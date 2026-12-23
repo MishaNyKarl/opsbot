@@ -47,6 +47,7 @@ export function getConfig() {
   );
 
   return {
+    opsbotIntegrationSecret: process.env.OPSBOT_INTEGRATION_SECRET ?? "",
     opsvaultApiKey: process.env.OPSVAULT_API_KEY ?? "",
     opsvaultBaseUrl: process.env.OPSVAULT_BASE_URL ?? "https://portalwiki.club",
     telegramToken: token,

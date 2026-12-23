@@ -2,6 +2,7 @@ import { Bot } from "./bot.js";
 import { getConfig } from "./config.js";
 import { Monitor } from "./monitor.js";
 import { ServerMonitor, SERVER_PING_INTERVAL_MS } from "./serverMonitor.js";
+import { OpsvaultIdentity } from "./opsvaultIdentity.js";
 import { OpsvaultServerSync, SERVER_SYNC_INTERVAL_MS } from "./opsvaultServers.js";
 import { Storage } from "./storage.js";
 import { TelegramClient } from "./telegram.js";
@@ -27,6 +28,7 @@ const bot = new Bot({
   telegram,
   monitor,
   serverMonitor,
+  identity: new OpsvaultIdentity({ baseUrl: config.opsvaultBaseUrl, secret: config.opsbotIntegrationSecret }),
   bootstrapAdminIds: config.adminIds,
 });
 

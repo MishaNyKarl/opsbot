@@ -1,0 +1,24 @@
+export class OpsvaultIdentity {
+  constructor({ baseUrl, secret }) {
+    this.baseUrl = baseUrl;
+    this.secret = secret;
+  }
+  get configured() { return Boolean(this.secret); }
+  async call(path, payload) {
+    if (!this.configured) throw new Error("Связь с OpsVault временно не настроена.");
+    const base = new URL(this.baseUrl);
+    if (base.protocol !== "https:") throw new Error("Для связи с OpsVault нужен HTTPS.");
+    const response = await fetch(new URL(`/api/v1/opsbot/${path}/`, base), {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(15000),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.secret}` },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "OpsVault временно недоступен.");
+    return data;
+  }
+  status(user) { return this.call("link/status", this.identity(user)); }
+  start(user) { return this.call("link/start", this.identity(user)); }
+  register(user) { return this.call("register", { ...this.identity(user), ...user.opsvaultDraft }); }
+  identity(user) { return { telegram_id: Number(user.telegramId), telegram_username: user.username || "" }; }
+}

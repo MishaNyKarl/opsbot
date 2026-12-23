@@ -10,11 +10,12 @@ const SERVICE_NAMES = {
 };
 
 export class Bot {
-  constructor({ storage, telegram, monitor, serverMonitor, bootstrapAdminIds }) {
+  constructor({ storage, telegram, monitor, serverMonitor, identity, bootstrapAdminIds }) {
     this.storage = storage;
     this.telegram = telegram;
     this.monitor = monitor;
     this.serverMonitor = serverMonitor;
+    this.identity = identity;
     this.bootstrapAdminIds = bootstrapAdminIds;
     this.offset = 0;
     this.pendingInputs = new Map();
@@ -38,12 +39,29 @@ export class Bot {
 
   async handleMessage(message) {
     const chatId = String(message.chat.id);
+    if (message.chat.type !== "private" || chatId !== String(message.from.id)) return;
     await this.ensureUser(message);
 
     const text = message.text.trim();
     const pending = this.pendingInputs.get(chatId);
 
     try {
+      if (pending?.type === "opsvault_signup" && !text.startsWith("/")) return this.handleOpsvaultSignup(message, pending, text);
+      if (this.identity?.configured && (text === "/start" || !this.storage.getUser(message.from.id).opsvaultPrompted || this.storage.getUser(message.from.id).opsvaultLinked)) {
+        const user = this.storage.getUser(message.from.id);
+        let status;
+        try { status = await this.identity.status(user); }
+        catch (error) {
+          console.error("OpsVault identity check failed:", error.message);
+          if (user.status !== "active") return this.sendText(chatId, "OpsVault временно недоступен. Попробуйте позже.");
+          status = null;
+        }
+        if (status) {
+          const shouldPrompt = text === "/start" || !user.opsvaultPrompted || user.opsvaultLinked;
+          await this.storage.upsertUser({ telegramId: user.telegramId, opsvaultLinked: status.linked, opsvaultPrompted: true });
+          if (!status.linked && shouldPrompt) return this.showOpsvaultChoice(chatId, user);
+        }
+      }
       if (pending && !text.startsWith("/")) {
         return this.handlePendingInput(message, pending, text);
       }
@@ -63,6 +81,7 @@ export class Bot {
 
   async handleCallback(query) {
     const chatId = String(query.message.chat.id);
+    if (query.message.chat.type !== "private" || chatId !== String(query.from.id)) return;
     const userId = String(query.from.id);
     const data = query.data;
 
@@ -71,6 +90,10 @@ export class Bot {
     this.pendingInputs.delete(chatId);
 
     try {
+      if (data === "ops_link") return this.beginOpsvaultLink(chatId, userId);
+      if (data === "ops_signup") return this.beginOpsvaultSignup(chatId, userId);
+      if (data === "ops_check") return this.checkOpsvaultLink(chatId, userId);
+      if (data === "ops_later") return this.showMainMenu(chatId, userId);
       if (data === "menu") return this.showMainMenu(chatId, userId);
       if (data === "help") return this.showHelp(chatId, userId);
       if (data === "servers") return this.showServers(chatId, userId);
@@ -146,6 +169,56 @@ export class Bot {
     }
   }
 
+  async showOpsvaultChoice(chatId, user) {
+    const rows = [[{ text: "Да, связать аккаунт", callback_data: "ops_link" }],
+      [{ text: "Нет, создать аккаунт", callback_data: "ops_signup" }]];
+    if (user.status === "active") rows.push([{ text: "Позже", callback_data: "ops_later" }]);
+    return this.sendText(chatId, "У вас уже есть аккаунт OpsVault?", keyboard(rows));
+  }
+
+  async beginOpsvaultLink(chatId, userId) {
+    const user = this.storage.getUser(userId);
+    const result = await this.identity.start(user);
+    if (result.linked) return this.checkOpsvaultLink(chatId, userId);
+    return this.sendText(chatId, `Введите код ${result.code} в профиле OpsVault: https://portalwiki.club/accounts/profile/#telegram-link\nКод действует 15 минут. Не пересылайте его.`, keyboard([[{ text: "Я привязал аккаунт", callback_data: "ops_check" }]]));
+  }
+
+  async checkOpsvaultLink(chatId, userId) {
+    const user = this.storage.getUser(userId);
+    const result = await this.identity.status(user);
+    if (!result.linked) return this.sendText(chatId, "Связь пока не подтверждена в профиле.", keyboard([[{ text: "Проверить ещё раз", callback_data: "ops_check" }, { text: "Новый код", callback_data: "ops_link" }]]));
+    await this.storage.upsertUser({ telegramId: user.telegramId, opsvaultLinked: true, opsvaultDraft: null });
+    if (user.status !== "active") await this.notifyAdminsAboutRequest(this.storage.getUser(userId));
+    return this.sendText(chatId, `Аккаунт OpsVault ${result.username} привязан.${user.status !== "active" ? " Дождитесь подтверждения доступа к боту администратором." : ""}`, keyboard([[{ text: "Меню", callback_data: "menu" }]]));
+  }
+
+  async beginOpsvaultSignup(chatId, userId) {
+    const user = this.storage.getUser(userId);
+    if (!user.username) return this.sendText(chatId, "Укажите username в настройках Telegram, затем напишите /start.");
+    this.pendingInputs.set(chatId, { type: "opsvault_signup", step: "username", draft: {} });
+    return this.sendText(chatId, "Укажите желаемый никнейм для входа в OpsVault.");
+  }
+
+  async handleOpsvaultSignup(message, pending, text) {
+    const chatId = String(message.chat.id);
+    if (pending.step === "username") {
+      if (!/^[\w.@+-]{1,150}$/.test(text)) return this.sendText(chatId, "Никнейм: латинские буквы, цифры и символы . @ + - _.");
+      pending.draft.username = text; pending.step = "email";
+      return this.sendText(chatId, "Укажите рабочую почту.");
+    }
+    if (pending.step === "email") {
+      if (text.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) return this.sendText(chatId, "Укажите корректную рабочую почту.");
+      pending.draft.email = text; pending.step = "description";
+      return this.sendText(chatId, "Коротко напишите, чем занимаетесь в компании.");
+    }
+    if (!text || text.length > 255) return this.sendText(chatId, "Описание должно содержать от 1 до 255 символов.");
+    pending.draft.description = text;
+    this.pendingInputs.delete(chatId);
+    const user = await this.storage.upsertUser({ telegramId: message.from.id, opsvaultDraft: pending.draft });
+    await this.notifyAdminsAboutRequest(user);
+    return this.sendText(chatId, "Анкета отправлена администратору. После подтверждения бот пришлёт логин и пароль в этот чат.");
+  }
+
   async ensureUser(message) {
     const telegramId = String(message.from.id);
     const existing = this.storage.getUser(telegramId);
@@ -160,7 +233,7 @@ export class Bot {
         role: isBootstrapAdmin ? "admin" : "buyer",
         status: isBootstrapAdmin ? "active" : "pending",
       });
-      if (!isBootstrapAdmin) await this.notifyAdminsAboutRequest(user);
+      if (!isBootstrapAdmin && !this.identity?.configured) await this.notifyAdminsAboutRequest(user);
       return;
     }
 
@@ -238,7 +311,7 @@ export class Bot {
   }
 
   async showAdminMenu(chatId) {
-    const pendingCount = this.storage.listUsers().filter((user) => user.status === "pending").length;
+    const pendingCount = this.storage.listUsers().filter((user) => user.opsvaultDraft || (user.status === "pending" && (!this.identity?.configured || user.opsvaultLinked))).length;
 
     return this.sendText(
       chatId,
@@ -254,12 +327,15 @@ export class Bot {
   }
 
   async showPendingUsers(chatId) {
-    const users = this.storage.listUsers().filter((user) => user.status === "pending");
+    const users = this.storage.listUsers().filter((user) => user.opsvaultDraft || (user.status === "pending" && (!this.identity?.configured || user.opsvaultLinked)));
     if (!users.length) return this.sendText(chatId, "Новых заявок нет.", adminBackKeyboard());
 
     return this.sendText(
       chatId,
-      "Заявки на доступ:",
+      ["Заявки на доступ:", ...users.map((user) => {
+        const draft = user.opsvaultDraft;
+        return draft ? `${formatUserShort(user)} — OpsVault: ${draft.username}, ${draft.email}, ${draft.description}` : `${formatUserShort(user)} — аккаунт OpsVault привязан`;
+      })].join("\n"),
       keyboard([
         ...users.map((user) => [
           {
@@ -274,6 +350,17 @@ export class Bot {
 
   async approveUser(chatId, telegramId) {
     const existing = this.storage.getUser(telegramId);
+    if (this.identity?.configured && existing?.opsvaultDraft) {
+      const status = await this.identity.status(existing);
+      const result = status.linked ? { created: true, delivered: true, username: status.username } : await this.identity.register(existing);
+      if (!result.created) throw new Error("OpsVault не подтвердил создание аккаунта.");
+      await this.storage.upsertUser({ telegramId, opsvaultLinked: true, opsvaultDraft: null, opsvaultApprovedBy: String(chatId), opsvaultApprovedAt: new Date().toISOString() });
+      if (!result.delivered) {
+        await this.storage.setUserRole(telegramId, "buyer");
+        return this.sendText(chatId, `Аккаунт ${result.username} создан, но Telegram не подтвердил доставку пароля. Нужна повторная смена пароля.`, adminBackKeyboard());
+      }
+    }
+    if (this.identity?.configured && (!existing || (!existing.opsvaultLinked && !existing.opsvaultDraft))) throw new Error("Сначала сотрудник должен связать аккаунт или заполнить анкету.");
     if (!existing) {
       await this.storage.upsertUser({ telegramId, role: "buyer", status: "active" });
     } else {
@@ -835,6 +922,7 @@ export class Bot {
       "Новая заявка на доступ",
       `Пользователь: ${formatUserShort(user)}`,
       `Telegram ID: ${user.telegramId}`,
+      user.opsvaultDraft ? `Новый OpsVault: ${user.opsvaultDraft.username}\nПочта: ${user.opsvaultDraft.email}\nРоль: ${user.opsvaultDraft.description}` : "Аккаунт OpsVault привязан",
     ].join("\n");
     const markup = keyboard([
       [{ text: "Подтвердить", callback_data: `approve:${user.telegramId}` }],
