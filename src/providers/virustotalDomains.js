@@ -1,4 +1,4 @@
-const OPSVAULT_BASE_URL = "https://portalwiki.world";
+const OPSVAULT_BASE_URL = "https://portalwiki.club";
 const VIRUSTOTAL_BASE_URL = "https://www.virustotal.com/api/v3";
 const VIRUSTOTAL_BATCH_SIZE = 4;
 const VIRUSTOTAL_RATE_WINDOW_MS = 60 * 1000;

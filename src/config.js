@@ -48,7 +48,7 @@ export function getConfig() {
 
   return {
     opsvaultApiKey: process.env.OPSVAULT_API_KEY ?? "",
-    opsvaultBaseUrl: process.env.OPSVAULT_BASE_URL ?? "https://portalwiki.world",
+    opsvaultBaseUrl: process.env.OPSVAULT_BASE_URL ?? "https://portalwiki.club",
     telegramToken: token,
     adminIds,
     checkIntervalMs: intervalMinutes * 60 * 1000,

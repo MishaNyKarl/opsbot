@@ -33,3 +33,18 @@ test("sync preserves subscriptions, manual entries and restores removed servers"
     assert.deepEqual(storage.getServer(existing.id).subscribers, ["42"]);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("VirusTotal monitor reads domains from the current OpsVault host", async () => {
+  const { getVirustotalDomainsSnapshot } = await import("../src/providers/virustotalDomains.js");
+  const previous = globalThis.fetch;
+  let requested;
+  globalThis.fetch = async (url) => {
+    requested = new URL(url);
+    return new Response(JSON.stringify({ results: [], next_offset: null }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    await getVirustotalDomainsSnapshot({ apiKey: "test", opsvaultApiKey: "test" });
+    assert.equal(requested.origin, "https://portalwiki.club");
+    assert.equal(requested.pathname, "/api/v1/domains/");
+  } finally { globalThis.fetch = previous; }
+});
