@@ -150,6 +150,9 @@ export class Bot {
       if (data.startsWith("account:")) {
         return this.showAccountCard(chatId, userId, data.slice("account:".length));
       }
+      if (data.startsWith("set_datalix_email:")) {
+        return this.askDatalixEmail(chatId, userId, data.slice("set_datalix_email:".length));
+      }
       if (data.startsWith("set_balance:")) {
         return this.askBalanceThreshold(chatId, userId, data.slice("set_balance:".length));
       }
@@ -667,7 +670,7 @@ export class Bot {
     const account = this.storage.getAccount(accountId);
     if (!account) throw new Error("Аккаунт не найден.");
     const user = this.storage.getUser(userId);
-    const isOwner = account.buyerTelegramId === String(userId);
+    const isOwner = user?.status === "active" && account.buyerTelegramId === String(userId);
     const isAdmin = user?.role === "admin" && user.status === "active";
 
     if (!isOwner && !isAdmin) {
@@ -683,6 +686,9 @@ export class Bot {
         buttons.push([{ text: "Настроить срок", callback_data: `set_expiry:${account.id}` }]);
       }
     }
+    if (account.service === "datalix" && (isOwner || isAdmin) && user?.status === "active") {
+      buttons.push([{ text: "Почта входа Datalix", callback_data: `set_datalix_email:${account.id}` }]);
+    }
     if (isAdmin) {
       buttons.push([{ text: "Удалить аккаунт", callback_data: `remove_account:${account.id}` }]);
     }
@@ -694,6 +700,7 @@ export class Bot {
         accountLabel(account),
         `ID: ${account.id}`,
         `Баер: ${account.buyerTelegramId}`,
+        account.service === "datalix" ? `Почта входа: ${account.loginEmail || "не указана"}` : null,
         account.service === "virustotal_domains"
           ? `Проверка: раз в день, вручную — по кнопке`
           : `Порог баланса: ${account.balanceThreshold ?? "не задан"}`,
@@ -703,6 +710,22 @@ export class Bot {
       ].filter(Boolean).join("\n"),
       keyboard(buttons),
     );
+  }
+
+  ensureDatalixEmailAccess(userId, accountId) {
+    const user = this.storage.getUser(userId);
+    const account = this.storage.getAccount(accountId);
+    if (!account || account.service !== "datalix") throw new Error("Аккаунт Datalix не найден.");
+    if (user?.status !== "active" || (account.buyerTelegramId !== String(userId) && user.role !== "admin")) {
+      throw new Error("Настроить почту может только владелец аккаунта или администратор.");
+    }
+    return account;
+  }
+
+  async askDatalixEmail(chatId, userId, accountId) {
+    this.ensureDatalixEmailAccess(userId, accountId);
+    this.pendingInputs.set(String(chatId), { type: "set_datalix_email", accountId, ownerId: String(userId) });
+    return this.sendText(chatId, "Отправьте почту, с которой входите в аккаунт Datalix. Чтобы удалить сохранённый адрес, отправьте -.", keyboard([[{ text: "Отмена", callback_data: `account:${accountId}` }]]));
   }
 
   async askBalanceThreshold(chatId, userId, accountId) {
@@ -751,11 +774,16 @@ export class Bot {
         return this.askAccountData(chatId, pending.buyerId, pending.service);
       }
 
+      if (pending.service === "datalix" && secretApiKey && !isEmail(secretApiKey)) {
+        await this.sendText(chatId, "Проверьте почту входа и повторите ввод.", adminBackKeyboard());
+        return this.askAccountData(chatId, pending.buyerId, pending.service);
+      }
       const account = await this.storage.addAccount({
         buyerTelegramId: pending.buyerId,
         service: pending.service,
         name,
         credentials: buildAccountCredentials(pending.service, apiKey, secretApiKey),
+        loginEmail: pending.service === "datalix" ? secretApiKey || "" : "",
       });
 
       return this.sendText(
@@ -763,6 +791,15 @@ export class Bot {
         `Аккаунт добавлен.\n${accountLabel(account)}\nID: ${account.id}`,
         keyboard([[{ text: "Открыть аккаунт", callback_data: `account:${account.id}` }]]),
       );
+    }
+
+    if (pending.type === "set_datalix_email") {
+      const account = this.ensureDatalixEmailAccess(message.from.id, pending.accountId);
+      if (pending.ownerId !== String(message.from.id)) throw new Error("Действие принадлежит другому пользователю.");
+      const email = text === "-" ? "" : text.trim();
+      if (email && !isEmail(email)) return this.askDatalixEmail(chatId, message.from.id, account.id);
+      await this.storage.updateAccount(account.id, { loginEmail: email });
+      return this.sendText(chatId, email ? `Почта входа Datalix сохранена: ${email}` : "Почта входа удалена.", keyboard([[{ text: "К аккаунту", callback_data: `account:${account.id}` }]]));
     }
 
     if (pending.type === "set_balance") {
@@ -978,8 +1015,13 @@ function accountLabel(account) {
   return `${SERVICE_NAMES[account.service] ?? account.service}: ${account.name}`;
 }
 
+function isEmail(value) {
+  return value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
 function getAccountInputExample(service) {
   if (service === "porkbun") return "Название API_KEY SECRET_KEY";
+  if (service === "datalix") return "Название API_KEY ПОЧТА_ВХОДА (почта необязательна)";
   if (service === "virustotal_domains") return "Название VIRUSTOTAL_API_KEY OPSVAULT_API_KEY";
   return "Название API_KEY";
 }

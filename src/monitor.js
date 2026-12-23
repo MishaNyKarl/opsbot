@@ -119,6 +119,7 @@ export class Monitor {
           "Alert: сервер Datalix в статусе error",
           `Сервис: ${account.service}`,
           `Аккаунт: ${account.name}`,
+          `Почта входа Datalix: ${account.loginEmail || "не указана"}`,
           `Сервер: ${status.label}`,
           `Статус: ${status.statusLabel ?? status.status}`,
         ].join("\n");

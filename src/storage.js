@@ -138,6 +138,7 @@ export class Storage {
       buyerTelegramId: String(input.buyerTelegramId),
       service: input.service,
       name: input.name,
+      loginEmail: input.loginEmail || "",
       credentials: input.credentials,
       balanceThreshold: input.balanceThreshold,
       expiryThresholdDays: input.expiryThresholdDays,
