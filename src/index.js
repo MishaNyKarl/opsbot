@@ -2,6 +2,7 @@ import { Bot } from "./bot.js";
 import { getConfig } from "./config.js";
 import { Monitor } from "./monitor.js";
 import { ServerMonitor, SERVER_PING_INTERVAL_MS } from "./serverMonitor.js";
+import { OpsvaultServerSync, SERVER_SYNC_INTERVAL_MS } from "./opsvaultServers.js";
 import { Storage } from "./storage.js";
 import { TelegramClient } from "./telegram.js";
 
@@ -39,6 +40,14 @@ setInterval(() => {
   serverMonitor.checkAll().catch((error) => console.error("Scheduled server ping error:", error));
 }, SERVER_PING_INTERVAL_MS);
 
+const serverSync = new OpsvaultServerSync({ storage, baseUrl: config.opsvaultBaseUrl, apiKey: config.opsvaultApiKey });
+if (config.opsvaultApiKey) {
+  const syncServers = () => serverSync.sync().catch((error) => console.error("OpsVault server sync error:", error.message));
+  setInterval(syncServers, SERVER_SYNC_INTERVAL_MS);
+  await syncServers();
+} else {
+  console.warn("OpsVault server sync disabled: OPSVAULT_API_KEY is not configured.");
+}
 serverMonitor.checkAll().catch((error) => console.error("Initial server ping error:", error));
 
 console.log(`Opsbot запущен. Интервал проверки сервисов: ${Math.round(config.checkIntervalMs / 60000)} мин. Интервал ping: ${Math.round(SERVER_PING_INTERVAL_MS / 60000)} мин.`);

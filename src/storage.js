@@ -200,9 +200,38 @@ export class Storage {
     return server;
   }
 
+  async syncOpsvaultServers(remoteServers) {
+    const now = new Date().toISOString();
+    const seen = new Set();
+    for (const remote of remoteServers) {
+      let server = this.data.servers.find((item) => item.opsvaultId === remote.id);
+      if (!server) server = this.data.servers.find((item) => !item.deletedAt && !item.opsvaultId && item.host.toLowerCase() === remote.host.toLowerCase());
+      if (!server) {
+        server = { id: `ov_${remote.id}`, subscribers: [], enabled: true, lastStatus: null,
+          lastCheckedAt: null, lastError: null, outageCandidateSince: null, confirmingOutage: false, createdAt: now };
+        this.data.servers.push(server);
+      }
+      if (server.host && server.host !== remote.host) {
+        Object.assign(server, { lastStatus: null, lastCheckedAt: null, lastError: null, outageCandidateSince: null, confirmingOutage: false });
+      }
+      Object.assign(server, { opsvaultId: remote.id, name: remote.name || remote.host, host: remote.host, updatedAt: now });
+      if (server.removedByOpsvault) { delete server.deletedAt; delete server.removedByOpsvault; }
+      seen.add(remote.id);
+    }
+    for (const server of this.data.servers) {
+      if (server.opsvaultId && !seen.has(server.opsvaultId) && !server.deletedAt) {
+        server.deletedAt = now;
+        server.removedByOpsvault = true;
+        server.updatedAt = now;
+      }
+    }
+    await this.save();
+  }
+
   async removeServer(serverId) {
     const server = this.getServer(serverId);
     if (!server) throw new Error(`Server ${serverId} not found`);
+    if (server.opsvaultId) throw new Error("Сервером управляет OpsVault.");
     server.deletedAt = new Date().toISOString();
     server.updatedAt = new Date().toISOString();
     await this.save();

@@ -26,6 +26,8 @@ TELEGRAM_BOT_TOKEN=123456:replace_me
 ADMIN_TELEGRAM_IDS=123456789,987654321
 CHECK_INTERVAL_MINUTES=60
 DATA_FILE=/data/opsbot.json
+OPSVAULT_BASE_URL=https://portalwiki.world
+OPSVAULT_API_KEY=ваш_API_ключ
 ```
 
 Если локально уже есть `data/opsbot.json`, перенесите его на сервер в:
