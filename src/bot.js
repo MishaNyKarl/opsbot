@@ -418,7 +418,7 @@ export class Bot {
     } else {
       rows.push([{ text: "Подписаться на алерты", callback_data: `subscribe_server:${server.id}` }]);
     }
-    if (isAdmin) {
+    if (isAdmin && !server.opsvaultId) {
       rows.push([{ text: "Удалить сервер", callback_data: `remove_server:${server.id}` }]);
     }
     rows.push([{ text: "Назад", callback_data: "servers" }]);
