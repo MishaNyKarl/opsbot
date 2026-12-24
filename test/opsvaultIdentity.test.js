@@ -50,3 +50,13 @@ test("group chat does not start onboarding or register a user", async () => {
   assert.equal(f.users.size, 0);
   assert.equal(f.sent.length, 0);
 });
+
+test("administrator sees registration error when OpsVault rejects an application", async () => {
+  const f = fixture({ telegramId: "1", status: "active", role: "admin" });
+  f.users.set("42", { telegramId: "42", status: "pending", role: "buyer", username: "employee", opsvaultDraft: { username: "worker", email: "employee@example.com", description: "Аналитик" } });
+  f.identity.register = async () => { throw new Error("Эта почта уже зарегистрирована в OpsVault."); };
+  await f.bot.handleCallback(callback("approve:42", 1));
+  assert.match(f.sent.at(-1).text, /почта уже зарегистрирована/);
+  assert.equal(f.users.get("42").status, "pending");
+  assert.ok(f.users.get("42").opsvaultDraft);
+});

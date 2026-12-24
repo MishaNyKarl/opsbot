@@ -52,39 +52,39 @@ export class Bot {
 
     try {
       if (this.storage.getUser(chatId)?.status === "archived") {
-        if (text === "/start") return this.requestReapproval(chatId);
-        return this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
+        if (text === "/start") return await this.requestReapproval(chatId);
+        return await this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
       }
-      if (pending?.type === "opsvault_signup" && !text.startsWith("/")) return this.handleOpsvaultSignup(message, pending, text);
+      if (pending?.type === "opsvault_signup" && !text.startsWith("/")) return await this.handleOpsvaultSignup(message, pending, text);
       if (this.identity?.configured && (text === "/start" || !this.storage.getUser(message.from.id).opsvaultPrompted || this.storage.getUser(message.from.id).opsvaultLinked)) {
         const user = this.storage.getUser(message.from.id);
         let status;
         try { status = await this.identity.status(user); }
         catch (error) {
           console.error("OpsVault identity check failed:", error.message);
-          if (user.status !== "active") return this.sendText(chatId, "OpsVault временно недоступен. Попробуйте позже.");
+          if (user.status !== "active") return await this.sendText(chatId, "OpsVault временно недоступен. Попробуйте позже.");
           status = null;
         }
         if (status) {
           const shouldPrompt = text === "/start" || !user.opsvaultPrompted || user.opsvaultLinked;
           await this.storage.upsertUser({ telegramId: user.telegramId, opsvaultLinked: status.linked, opsvaultPrompted: true });
-          if (!status.linked && shouldPrompt) return this.showOpsvaultChoice(chatId, user);
+          if (!status.linked && shouldPrompt) return await this.showOpsvaultChoice(chatId, user);
         }
       }
       if (pending && !text.startsWith("/")) {
-        return this.handlePendingInput(message, pending, text);
+        return await this.handlePendingInput(message, pending, text);
       }
 
       if (text === "/start" || text === "/menu" || text === "/help") {
-        return this.showMainMenu(chatId, message.from.id);
+        return await this.showMainMenu(chatId, message.from.id);
       }
       if (text === "/id") {
-        return this.sendText(chatId, `Ваш Telegram ID: ${chatId}`, mainMenuKeyboard());
+        return await this.sendText(chatId, `Ваш Telegram ID: ${chatId}`, mainMenuKeyboard());
       }
 
-      return this.showMainMenu(chatId, message.from.id);
+      return await this.showMainMenu(chatId, message.from.id);
     } catch (error) {
-      return this.sendText(chatId, `Ошибка: ${error.message}`, mainMenuKeyboard());
+      return await this.sendText(chatId, `Ошибка: ${error.message}`, mainMenuKeyboard());
     }
   }
 
@@ -99,108 +99,108 @@ export class Bot {
     await this.recordConversation(chatId, "button", button?.text || "Нажата кнопка");
     await this.telegram.answerCallbackQuery(query.id);
     this.pendingInputs.delete(chatId);
-    if (this.storage.getUser(userId)?.status === "archived") return this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
+    if (this.storage.getUser(userId)?.status === "archived") return await this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
     if (!data.startsWith("broadcast_send:")) this.broadcastDrafts.delete(chatId);
 
     try {
-      if (data === "ops_link") return this.beginOpsvaultLink(chatId, userId);
-      if (data === "ops_signup") return this.beginOpsvaultSignup(chatId, userId);
-      if (data === "ops_check") return this.checkOpsvaultLink(chatId, userId);
-      if (data === "ops_later") return this.showMainMenu(chatId, userId);
-      if (data === "menu") return this.showMainMenu(chatId, userId);
-      if (data === "help") return this.showHelp(chatId, userId);
-      if (data === "servers") return this.showServers(chatId, userId);
-      if (data === "check_servers") return this.checkVisibleServersNow(chatId, userId);
-      if (data === "add_server") return this.adminOnly(chatId, userId, () => this.askServerData(chatId));
+      if (data === "ops_link") return await this.beginOpsvaultLink(chatId, userId);
+      if (data === "ops_signup") return await this.beginOpsvaultSignup(chatId, userId);
+      if (data === "ops_check") return await this.checkOpsvaultLink(chatId, userId);
+      if (data === "ops_later") return await this.showMainMenu(chatId, userId);
+      if (data === "menu") return await this.showMainMenu(chatId, userId);
+      if (data === "help") return await this.showHelp(chatId, userId);
+      if (data === "servers") return await this.showServers(chatId, userId);
+      if (data === "check_servers") return await this.checkVisibleServersNow(chatId, userId);
+      if (data === "add_server") return await this.adminOnly(chatId, userId, () => this.askServerData(chatId));
       if (data.startsWith("server:")) {
-        return this.showServerCard(chatId, userId, data.slice("server:".length));
+        return await this.showServerCard(chatId, userId, data.slice("server:".length));
       }
       if (data.startsWith("check_server:")) {
-        return this.checkServerNow(chatId, userId, data.slice("check_server:".length));
+        return await this.checkServerNow(chatId, userId, data.slice("check_server:".length));
       }
       if (data.startsWith("subscribe_server:")) {
-        return this.subscribeServer(chatId, userId, data.slice("subscribe_server:".length));
+        return await this.subscribeServer(chatId, userId, data.slice("subscribe_server:".length));
       }
       if (data.startsWith("unsubscribe_server:")) {
-        return this.unsubscribeServer(chatId, userId, data.slice("unsubscribe_server:".length));
+        return await this.unsubscribeServer(chatId, userId, data.slice("unsubscribe_server:".length));
       }
       if (data.startsWith("remove_server:")) {
-        return this.adminOnly(chatId, userId, () => this.confirmRemoveServer(chatId, data.slice("remove_server:".length)));
+        return await this.adminOnly(chatId, userId, () => this.confirmRemoveServer(chatId, data.slice("remove_server:".length)));
       }
       if (data.startsWith("confirm_remove_server:")) {
-        return this.adminOnly(chatId, userId, () => this.removeServer(chatId, data.slice("confirm_remove_server:".length)));
+        return await this.adminOnly(chatId, userId, () => this.removeServer(chatId, data.slice("confirm_remove_server:".length)));
       }
-      if (data === "my_accounts") return this.showBuyerAccounts(chatId, userId);
-      if (data === "check_my") return this.runManualCheck(chatId, userId);
-      if (data === "expired_my") return this.runManualCheck(chatId, userId, null, { showExpired: true });
+      if (data === "my_accounts") return await this.showBuyerAccounts(chatId, userId);
+      if (data === "check_my") return await this.runManualCheck(chatId, userId);
+      if (data === "expired_my") return await this.runManualCheck(chatId, userId, null, { showExpired: true });
       if (data.startsWith("check_account:")) {
-        return this.runManualCheck(chatId, userId, data.slice("check_account:".length));
+        return await this.runManualCheck(chatId, userId, data.slice("check_account:".length));
       }
       if (data.startsWith("expired_account:")) {
-        return this.runManualCheck(chatId, userId, data.slice("expired_account:".length), { showExpired: true });
+        return await this.runManualCheck(chatId, userId, data.slice("expired_account:".length), { showExpired: true });
       }
       if (data.startsWith("domain_alerts:")) {
-        return this.showDomainAlerts(chatId, userId, data.slice("domain_alerts:".length));
+        return await this.showDomainAlerts(chatId, userId, data.slice("domain_alerts:".length));
       }
 
-      if (data === "broadcast") return this.adminOnly(chatId, userId, () => this.showBroadcastMenu(chatId));
-      if (data === "broadcast_all") return this.adminOnly(chatId, userId, () => this.askBroadcastText(chatId, null));
-      if (data === "broadcast_groups") return this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, 0));
-      if (/^broadcast_groups:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, Number(data.split(":")[1])));
-      if (/^broadcast_group:[a-f0-9]{16}$/.test(data)) return this.adminOnly(chatId, userId, () => this.askBroadcastGroup(chatId, data.split(":")[1]));
-      if (/^broadcast_send:[a-f0-9]{16}$/.test(data)) return this.adminOnly(chatId, userId, () => this.confirmBroadcast(chatId, data.split(":")[1]));
-      if (data === "broadcast_cancel") return this.adminOnly(chatId, userId, () => this.cancelBroadcast(chatId));
-      if (/^tag_user:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.askUserTags(chatId, data.split(":")[1]));
-      if (data === "conversation_users") return this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, 0));
-      if (/^conversation_users:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, Number(data.split(":")[1])));
+      if (data === "broadcast") return await this.adminOnly(chatId, userId, () => this.showBroadcastMenu(chatId));
+      if (data === "broadcast_all") return await this.adminOnly(chatId, userId, () => this.askBroadcastText(chatId, null));
+      if (data === "broadcast_groups") return await this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, 0));
+      if (/^broadcast_groups:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, Number(data.split(":")[1])));
+      if (/^broadcast_group:[a-f0-9]{16}$/.test(data)) return await this.adminOnly(chatId, userId, () => this.askBroadcastGroup(chatId, data.split(":")[1]));
+      if (/^broadcast_send:[a-f0-9]{16}$/.test(data)) return await this.adminOnly(chatId, userId, () => this.confirmBroadcast(chatId, data.split(":")[1]));
+      if (data === "broadcast_cancel") return await this.adminOnly(chatId, userId, () => this.cancelBroadcast(chatId));
+      if (/^tag_user:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.askUserTags(chatId, data.split(":")[1]));
+      if (data === "conversation_users") return await this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, 0));
+      if (/^conversation_users:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, Number(data.split(":")[1])));
       if (/^conversation:\d+:\d+$/.test(data)) {
         const [, targetId, page] = data.split(":");
-        return this.adminOnly(chatId, userId, () => this.showConversation(chatId, targetId, Number(page)));
+        return await this.adminOnly(chatId, userId, () => this.showConversation(chatId, targetId, Number(page)));
       }
-      if (data === "admin") return this.adminOnly(chatId, userId, () => this.showAdminMenu(chatId));
-      if (data === "pending_users") return this.adminOnly(chatId, userId, () => this.showPendingUsers(chatId));
+      if (data === "admin") return await this.adminOnly(chatId, userId, () => this.showAdminMenu(chatId));
+      if (data === "pending_users") return await this.adminOnly(chatId, userId, () => this.showPendingUsers(chatId));
       if (data.startsWith("approve:")) {
-        return this.adminOnly(chatId, userId, () => this.approveUser(chatId, data.slice("approve:".length)));
+        return await this.adminOnly(chatId, userId, () => this.approveUser(chatId, data.slice("approve:".length)));
       }
-      if (data === "buyers") return this.adminOnly(chatId, userId, () => this.showBuyers(chatId));
-      if (/^buyers:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1])));
-      if (data === "archived_users") return this.adminOnly(chatId, userId, () => this.showBuyers(chatId, 0, true));
-      if (/^archived_users:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1]), true));
-      if (/^archive_user:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.confirmArchiveUser(chatId, data.split(":")[1]));
-      if (/^archive_confirm:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.archiveUser(chatId, data.split(":")[1]));
+      if (data === "buyers") return await this.adminOnly(chatId, userId, () => this.showBuyers(chatId));
+      if (/^buyers:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1])));
+      if (data === "archived_users") return await this.adminOnly(chatId, userId, () => this.showBuyers(chatId, 0, true));
+      if (/^archived_users:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1]), true));
+      if (/^archive_user:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.confirmArchiveUser(chatId, data.split(":")[1]));
+      if (/^archive_confirm:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.archiveUser(chatId, data.split(":")[1]));
       if (data.startsWith("buyer:")) {
-        return this.adminOnly(chatId, userId, () => this.showBuyerCard(chatId, data.slice("buyer:".length)));
+        return await this.adminOnly(chatId, userId, () => this.showBuyerCard(chatId, data.slice("buyer:".length)));
       }
       if (data.startsWith("add_account:")) {
-        return this.adminOnly(chatId, userId, () => this.chooseService(chatId, data.slice("add_account:".length)));
+        return await this.adminOnly(chatId, userId, () => this.chooseService(chatId, data.slice("add_account:".length)));
       }
       if (data.startsWith("service:")) {
         const [, buyerId, service] = data.split(":");
-        return this.adminOnly(chatId, userId, () => this.askAccountData(chatId, buyerId, service));
+        return await this.adminOnly(chatId, userId, () => this.askAccountData(chatId, buyerId, service));
       }
-      if (data === "all_accounts") return this.adminOnly(chatId, userId, () => this.showAllAccounts(chatId));
+      if (data === "all_accounts") return await this.adminOnly(chatId, userId, () => this.showAllAccounts(chatId));
       if (data.startsWith("account:")) {
-        return this.showAccountCard(chatId, userId, data.slice("account:".length));
+        return await this.showAccountCard(chatId, userId, data.slice("account:".length));
       }
       if (data.startsWith("set_datalix_email:")) {
-        return this.askDatalixEmail(chatId, userId, data.slice("set_datalix_email:".length));
+        return await this.askDatalixEmail(chatId, userId, data.slice("set_datalix_email:".length));
       }
       if (data.startsWith("set_balance:")) {
-        return this.askBalanceThreshold(chatId, userId, data.slice("set_balance:".length));
+        return await this.askBalanceThreshold(chatId, userId, data.slice("set_balance:".length));
       }
       if (data.startsWith("set_expiry:")) {
-        return this.askExpiryThreshold(chatId, userId, data.slice("set_expiry:".length));
+        return await this.askExpiryThreshold(chatId, userId, data.slice("set_expiry:".length));
       }
       if (data.startsWith("remove_account:")) {
-        return this.adminOnly(chatId, userId, () => this.confirmRemoveAccount(chatId, data.slice("remove_account:".length)));
+        return await this.adminOnly(chatId, userId, () => this.confirmRemoveAccount(chatId, data.slice("remove_account:".length)));
       }
       if (data.startsWith("confirm_remove_account:")) {
-        return this.adminOnly(chatId, userId, () => this.removeAccount(chatId, data.slice("confirm_remove_account:".length)));
+        return await this.adminOnly(chatId, userId, () => this.removeAccount(chatId, data.slice("confirm_remove_account:".length)));
       }
 
-      return this.sendText(chatId, "Не понял действие. Вернул главное меню.", mainMenuKeyboard());
+      return await this.sendText(chatId, "Не понял действие. Вернул главное меню.", mainMenuKeyboard());
     } catch (error) {
-      return this.sendText(chatId, `Ошибка: ${error.message}`, mainMenuKeyboard());
+      return await this.sendText(chatId, `Ошибка: ${error.message}`, mainMenuKeyboard());
     }
   }
 
@@ -604,7 +604,7 @@ export class Bot {
     const visibleUsers = users.slice(page * 8, page * 8 + 8);
     const statuses = await this.inspectOpsvaultUsers(visibleUsers);
     const rows = visibleUsers.map((user) => [{
-      text: `${opsvaultStatusIcon(statuses.get(user.telegramId))} ${formatUserShort(user)}${user.status !== "active" && !archived ? " (неактивен)" : ""}`, callback_data: `buyer:${user.telegramId}`,
+      text: `${opsvaultStatusIcon(statuses.get(user.telegramId))} ${formatUserShort(user)}${user.status === "pending" && !archived ? " (ожидает подтверждения)" : user.status !== "active" && !archived ? " (доступ отключён)" : ""}`, callback_data: `buyer:${user.telegramId}`,
     }]);
     const nav = [];
     const prefix = archived ? "archived_users" : "buyers";
@@ -613,7 +613,7 @@ export class Bot {
     if (nav.length) rows.push(nav);
     if (!archived) rows.push([{ text: "Пользователи в архиве", callback_data: "archived_users" }]);
     rows.push([{ text: "Назад", callback_data: archived ? "buyers" : "admin" }]);
-    return this.sendText(chatId, `${archived ? "Пользователи в архиве" : "Пользователи"} (${page + 1}/${pages}):\n✅ OpsVault подключён · ❌ не подключён · ⛔ аккаунт недоступен · ❔ статус неизвестен`, keyboard(rows));
+    return this.sendText(chatId, `${archived ? "Пользователи в архиве" : "Пользователи"} (${page + 1}/${pages}):\n✅ OpsVault подключён · ❌ не подключён · ⛔ аккаунт недоступен`, keyboard(rows));
   }
 
   async showBuyerCard(chatId, buyerId) {
