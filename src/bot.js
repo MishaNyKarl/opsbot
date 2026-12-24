@@ -51,6 +51,10 @@ export class Bot {
     await this.recordConversation(chatId, "incoming", text, { pending: pending?.type });
 
     try {
+      if (this.storage.getUser(chatId)?.status === "archived") {
+        if (text === "/start") return this.requestReapproval(chatId);
+        return this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
+      }
       if (pending?.type === "opsvault_signup" && !text.startsWith("/")) return this.handleOpsvaultSignup(message, pending, text);
       if (this.identity?.configured && (text === "/start" || !this.storage.getUser(message.from.id).opsvaultPrompted || this.storage.getUser(message.from.id).opsvaultLinked)) {
         const user = this.storage.getUser(message.from.id);
@@ -95,6 +99,7 @@ export class Bot {
     await this.recordConversation(chatId, "button", button?.text || "Нажата кнопка");
     await this.telegram.answerCallbackQuery(query.id);
     this.pendingInputs.delete(chatId);
+    if (this.storage.getUser(userId)?.status === "archived") return this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
     if (!data.startsWith("broadcast_send:")) this.broadcastDrafts.delete(chatId);
 
     try {
@@ -159,6 +164,10 @@ export class Bot {
       }
       if (data === "buyers") return this.adminOnly(chatId, userId, () => this.showBuyers(chatId));
       if (/^buyers:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1])));
+      if (data === "archived_users") return this.adminOnly(chatId, userId, () => this.showBuyers(chatId, 0, true));
+      if (/^archived_users:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1]), true));
+      if (/^archive_user:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.confirmArchiveUser(chatId, data.split(":")[1]));
+      if (/^archive_confirm:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.archiveUser(chatId, data.split(":")[1]));
       if (data.startsWith("buyer:")) {
         return this.adminOnly(chatId, userId, () => this.showBuyerCard(chatId, data.slice("buyer:".length)));
       }
@@ -277,6 +286,19 @@ export class Bot {
       chat: query.message.chat,
       text: "/menu",
     });
+  }
+
+  async requestReapproval(chatId) {
+    const user = this.storage.getUser(chatId);
+    let status = null;
+    if (this.identity?.configured) {
+      try { status = await this.identity.status(user); }
+      catch { return this.sendText(chatId, "Не удалось проверить OpsVault. Попробуйте отправить /start позже."); }
+    }
+    await this.storage.upsertUser({ telegramId: chatId, status: "pending", opsvaultLinked: Boolean(status?.linked), opsvaultPrompted: true, opsvaultDraft: null });
+    if (this.identity?.configured && !status.linked) return this.showOpsvaultChoice(chatId, this.storage.getUser(chatId));
+    await this.notifyAdminsAboutRequest(this.storage.getUser(chatId));
+    return this.sendText(chatId, "Заявка на повторное подтверждение отправлена администратору. Дождитесь решения.");
   }
 
   async showMainMenu(chatId, userId) {
@@ -451,13 +473,16 @@ export class Bot {
     let delivered = 0, failed = 0, skipped = 0;
     try {
       for (const id of draft.recipients) {
+        const sender = this.storage.getUser(chatId);
+        if (sender?.role !== "admin" || sender.status !== "active") break;
         const user = this.storage.getUser(id);
         if (!user || user.status !== "active" || (draft.tag && !user.tags?.includes(draft.tag))) { skipped++; continue; }
         try { await this.sendText(id, draft.text); delivered++; }
         catch { failed++; }
         await wait(50);
       }
-      await this.sendText(chatId, `Рассылка завершена.\nДоставлено Telegram: ${delivered}\nНе удалось доставить: ${failed}\nПропущено (доступ или тег изменился): ${skipped}`, keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
+      const sender = this.storage.getUser(chatId);
+      if (sender?.role === "admin" && sender.status === "active") await this.sendText(chatId, `Рассылка завершена.\nДоставлено Telegram: ${delivered}\nНе удалось доставить: ${failed}\nПропущено (доступ или тег изменился): ${skipped}`, keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
     } finally { this.broadcastsInProgress.delete(chatId); }
   }
 
@@ -521,6 +546,15 @@ export class Bot {
 
   async approveUser(chatId, telegramId) {
     const existing = this.storage.getUser(telegramId);
+    if (existing?.status === "archived") return this.sendText(chatId, "Пользователь в архиве. Сначала он должен отправить /start и запросить повторное подтверждение.", adminBackKeyboard());
+    if (this.identity?.configured && existing?.opsvaultLinked && !existing.opsvaultDraft) {
+      const current = (await this.inspectOpsvaultUsers([existing])).get(String(telegramId));
+      if (!current) return this.sendText(chatId, "Не удалось проверить связь с OpsVault. Попробуйте позже.", adminBackKeyboard());
+      if (current.status !== "linked") {
+        await this.storage.upsertUser({ telegramId, opsvaultLinked: false });
+        return this.sendText(chatId, current.status === "inactive" ? "Связанный аккаунт OpsVault недоступен. Проверьте его статус в OpsVault." : "Связь с OpsVault больше не подтверждена. Пользователь должен заново привязать аккаунт.", adminBackKeyboard());
+      }
+    }
     if (this.identity?.configured && existing?.opsvaultDraft) {
       const status = await this.identity.status(existing);
       const result = status.linked ? { created: true, delivered: true, username: status.username } : await this.identity.register(existing);
@@ -554,19 +588,32 @@ export class Bot {
     );
   }
 
-  async showBuyers(chatId, page = 0) {
-    const users = [...this.storage.listUsers()].sort((a, b) => (a.username || a.name || a.telegramId).localeCompare(b.username || b.name || b.telegramId, "ru"));
+  async inspectOpsvaultUsers(users) {
+    if (!users.length || !this.identity?.configured || !this.identity.inspect) return new Map();
+    try {
+      const result = await this.identity.inspect(users);
+      if (!Array.isArray(result.users)) return new Map();
+      return new Map(result.users.filter((item) => ["linked", "unlinked", "inactive"].includes(item.status)).map((item) => [String(item.telegram_id), item]));
+    } catch { return new Map(); }
+  }
+
+  async showBuyers(chatId, page = 0, archived = false) {
+    const users = this.storage.listUsers().filter((user) => (user.status === "archived") === archived).sort((a, b) => (a.username || a.name || a.telegramId).localeCompare(b.username || b.name || b.telegramId, "ru"));
     const pages = Math.max(1, Math.ceil(users.length / 8));
     page = Math.min(page, pages - 1);
-    const rows = users.slice(page * 8, page * 8 + 8).map((user) => [{
-      text: `${formatUserShort(user)}${user.status === "active" ? "" : " (неактивен)"}`, callback_data: `buyer:${user.telegramId}`,
+    const visibleUsers = users.slice(page * 8, page * 8 + 8);
+    const statuses = await this.inspectOpsvaultUsers(visibleUsers);
+    const rows = visibleUsers.map((user) => [{
+      text: `${opsvaultStatusIcon(statuses.get(user.telegramId))} ${formatUserShort(user)}${user.status !== "active" && !archived ? " (неактивен)" : ""}`, callback_data: `buyer:${user.telegramId}`,
     }]);
     const nav = [];
-    if (page > 0) nav.push({ text: "←", callback_data: `buyers:${page - 1}` });
-    if (page + 1 < pages) nav.push({ text: "→", callback_data: `buyers:${page + 1}` });
+    const prefix = archived ? "archived_users" : "buyers";
+    if (page > 0) nav.push({ text: "←", callback_data: `${prefix}:${page - 1}` });
+    if (page + 1 < pages) nav.push({ text: "→", callback_data: `${prefix}:${page + 1}` });
     if (nav.length) rows.push(nav);
-    rows.push([{ text: "Назад", callback_data: "admin" }]);
-    return this.sendText(chatId, `Пользователи (${page + 1}/${pages}):`, keyboard(rows));
+    if (!archived) rows.push([{ text: "Пользователи в архиве", callback_data: "archived_users" }]);
+    rows.push([{ text: "Назад", callback_data: archived ? "buyers" : "admin" }]);
+    return this.sendText(chatId, `${archived ? "Пользователи в архиве" : "Пользователи"} (${page + 1}/${pages}):\n✅ OpsVault подключён · ❌ не подключён · ⛔ аккаунт недоступен · ❔ статус неизвестен`, keyboard(rows));
   }
 
   async showBuyerCard(chatId, buyerId) {
@@ -574,16 +621,39 @@ export class Bot {
     if (!buyer) throw new Error("Пользователь не найден.");
 
     const accounts = this.storage.listAccounts({ buyerTelegramId: buyerId });
+    const status = (await this.inspectOpsvaultUsers([buyer])).get(buyer.telegramId);
+    const rows = [
+      [{ text: "Изменить теги", callback_data: `tag_user:${buyer.telegramId}` }],
+      [{ text: "Добавить аккаунт", callback_data: `add_account:${buyer.telegramId}` }],
+      ...accounts.map((account) => [{ text: accountLabel(account), callback_data: `account:${account.id}` }]),
+    ];
+    if (buyer.status !== "archived" && buyer.telegramId !== String(chatId) && !this.bootstrapAdminIds.has(buyer.telegramId)) rows.push([{ text: "В архив", callback_data: `archive_user:${buyer.telegramId}` }]);
+    rows.push([{ text: "Назад", callback_data: buyer.status === "archived" ? "archived_users" : "buyers" }]);
     return this.sendText(
       chatId,
-      [`Пользователь: ${formatUserShort(buyer)}`, `ID: ${buyer.telegramId}`, `Статус: ${buyer.status === "active" ? "активен" : "неактивен"}`, `Теги: ${(buyer.tags || []).join(", ") || "нет"}`, `Аккаунтов: ${accounts.length}`].join("\n"),
-      keyboard([
-        [{ text: "Изменить теги", callback_data: `tag_user:${buyer.telegramId}` }],
-        [{ text: "Добавить аккаунт", callback_data: `add_account:${buyer.telegramId}` }],
-        ...accounts.map((account) => [{ text: accountLabel(account), callback_data: `account:${account.id}` }]),
-        [{ text: "Назад", callback_data: "buyers" }],
-      ]),
+      [`Пользователь: ${formatUserShort(buyer)}`, `ID: ${buyer.telegramId}`, `Статус бота: ${buyer.status === "active" ? "активен" : buyer.status === "archived" ? "в архиве" : "ожидает подтверждения"}`, `OpsVault: ${opsvaultStatusText(status)}`, `Теги: ${(buyer.tags || []).join(", ") || "нет"}`, `Аккаунтов: ${accounts.length}`].join("\n"),
+      keyboard(rows),
     );
+  }
+
+  async confirmArchiveUser(chatId, targetId) {
+    const user = this.storage.getUser(targetId);
+    if (!user || user.status === "archived") return this.showBuyers(chatId);
+    if (targetId === String(chatId) || this.bootstrapAdminIds.has(targetId)) return this.sendText(chatId, "Нельзя отправить в архив себя или основного администратора.", adminBackKeyboard());
+    return this.sendText(chatId, `Отправить ${formatUserShort(user)} в архив? Доступ к боту отключится. После /start пользователь сможет запросить повторное подтверждение. Аккаунт OpsVault не изменится.`, keyboard([
+      [{ text: "Да, в архив", callback_data: `archive_confirm:${targetId}` }],
+      [{ text: "Отмена", callback_data: `buyer:${targetId}` }],
+    ]));
+  }
+
+  async archiveUser(chatId, targetId) {
+    const user = this.storage.getUser(targetId);
+    if (!user || user.status === "archived") return this.showBuyers(chatId);
+    if (targetId === String(chatId) || this.bootstrapAdminIds.has(targetId)) return this.sendText(chatId, "Нельзя отправить в архив себя или основного администратора.", adminBackKeyboard());
+    await this.storage.upsertUser({ telegramId: targetId, status: "archived", opsvaultDraft: null });
+    this.pendingInputs.delete(targetId);
+    this.broadcastDrafts.delete(targetId);
+    return this.sendText(chatId, `${formatUserShort(user)} отправлен в архив.`, keyboard([[{ text: "Пользователи", callback_data: "buyers" }, { text: "Архив", callback_data: "archived_users" }]]));
   }
 
   async chooseService(chatId, buyerId) {
@@ -1157,6 +1227,17 @@ function keyboard(inlineKeyboard) {
 
 function tagId(tag) {
   return createHash("sha256").update(tag).digest("hex").slice(0, 16);
+}
+
+function opsvaultStatusIcon(status) {
+  return ({ linked: "✅", unlinked: "❌", inactive: "⛔" })[status?.status] || "❔";
+}
+
+function opsvaultStatusText(status) {
+  if (status?.status === "linked") return `подключён${status.username ? ` (${status.username})` : ""}`;
+  if (status?.status === "inactive") return `аккаунт недоступен${status.username ? ` (${status.username})` : ""}`;
+  if (status?.status === "unlinked") return "не подключён";
+  return "неизвестно — не удалось проверить";
 }
 
 function mainMenuKeyboard() {
