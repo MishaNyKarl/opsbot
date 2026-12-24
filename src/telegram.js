@@ -1,5 +1,7 @@
 export class TelegramClient {
-  constructor(token) {
+  constructor(token, { conversations, storage } = {}) {
+    this.conversations = conversations;
+    this.storage = storage;
     this.token = token;
     this.baseUrl = `https://api.telegram.org/bot${token}`;
   }
@@ -21,13 +23,22 @@ export class TelegramClient {
   }
 
   async sendMessage(chatId, text, extra = {}) {
-    return this.call("sendMessage", {
-      chat_id: chatId,
-      text,
-      parse_mode: "HTML",
-      disable_web_page_preview: true,
-      ...extra,
-    });
+    const { skipConversationLog, ...telegramExtra } = extra;
+    try {
+      const result = await this.call("sendMessage", {
+        chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true, ...telegramExtra,
+      });
+      if (!skipConversationLog && this.storage?.getUser(chatId)) await this.recordConversation(chatId, text);
+      return result;
+    } catch (error) {
+      if (!skipConversationLog && this.storage?.getUser(chatId)) await this.recordConversation(chatId, text, true);
+      throw error;
+    }
+  }
+
+  async recordConversation(chatId, text, failed = false) {
+    try { await this.conversations?.append(chatId, "outgoing", text, { failed }); }
+    catch { console.error("Не удалось записать событие диалога"); }
   }
 
   async getUpdates(offset, timeout = 30) {

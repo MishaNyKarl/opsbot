@@ -10,7 +10,8 @@ const SERVICE_NAMES = {
 };
 
 export class Bot {
-  constructor({ storage, telegram, monitor, serverMonitor, identity, bootstrapAdminIds }) {
+  constructor({ storage, telegram, conversations, monitor, serverMonitor, identity, bootstrapAdminIds }) {
+    this.conversations = conversations;
     this.storage = storage;
     this.telegram = telegram;
     this.monitor = monitor;
@@ -44,6 +45,7 @@ export class Bot {
 
     const text = message.text.trim();
     const pending = this.pendingInputs.get(chatId);
+    await this.recordConversation(chatId, "incoming", text, { pending: pending?.type });
 
     try {
       if (pending?.type === "opsvault_signup" && !text.startsWith("/")) return this.handleOpsvaultSignup(message, pending, text);
@@ -86,6 +88,8 @@ export class Bot {
     const data = query.data;
 
     await this.ensureUserFromCallback(query);
+    const button = query.message.reply_markup?.inline_keyboard?.flat().find((item) => item.callback_data === data);
+    await this.recordConversation(chatId, "button", button?.text || "Нажата кнопка");
     await this.telegram.answerCallbackQuery(query.id);
     this.pendingInputs.delete(chatId);
 
@@ -130,6 +134,12 @@ export class Bot {
         return this.showDomainAlerts(chatId, userId, data.slice("domain_alerts:".length));
       }
 
+      if (data === "conversation_users") return this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, 0));
+      if (/^conversation_users:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, Number(data.split(":")[1])));
+      if (/^conversation:\d+:\d+$/.test(data)) {
+        const [, targetId, page] = data.split(":");
+        return this.adminOnly(chatId, userId, () => this.showConversation(chatId, targetId, Number(page)));
+      }
       if (data === "admin") return this.adminOnly(chatId, userId, () => this.showAdminMenu(chatId));
       if (data === "pending_users") return this.adminOnly(chatId, userId, () => this.showPendingUsers(chatId));
       if (data.startsWith("approve:")) {
@@ -176,7 +186,7 @@ export class Bot {
     const rows = [[{ text: "Да, связать аккаунт", callback_data: "ops_link" }],
       [{ text: "Нет, создать аккаунт", callback_data: "ops_signup" }]];
     if (user.status === "active") rows.push([{ text: "Позже", callback_data: "ops_later" }]);
-    return this.sendText(chatId, "У вас уже есть аккаунт OpsVault?", keyboard(rows));
+    return this.sendText(chatId, "Для поддержки бот сохраняет историю действий и ответов на 30 дней; произвольный текст и секреты скрыты. Историю видят администраторы.\n\nУ вас уже есть аккаунт OpsVault?", keyboard(rows));
   }
 
   async beginOpsvaultLink(chatId, userId) {
@@ -262,7 +272,7 @@ export class Bot {
     if (user?.role === "admin" && user.status === "active") {
       return this.sendText(
         chatId,
-        "Главное меню администратора.\nВыберите действие кнопками ниже.",
+        "Главное меню администратора.\nВыберите действие кнопками ниже.\n\nДействия и ответы бота доступны администраторам 30 дней; произвольный текст и секреты скрыты.",
         keyboard([
           [{ text: "Админка", callback_data: "admin" }],
           [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
@@ -280,6 +290,7 @@ export class Bot {
           "Вы зарегистрированы, но доступ еще не подтвержден администратором.",
           `Ваш Telegram ID: ${chatId}`,
           "После подтверждения я пришлю сообщение.",
+          "Действия и ответы бота доступны администраторам 30 дней; произвольный текст и секреты скрыты.",
         ].join("\n"),
         keyboard([[{ text: "Обновить статус", callback_data: "menu" }]]),
       );
@@ -287,7 +298,7 @@ export class Bot {
 
     return this.sendText(
       chatId,
-      "Главное меню баера.",
+      "Главное меню баера.\n\nДействия и ответы бота доступны администраторам 30 дней; произвольный текст и секреты скрыты.",
       keyboard([
         [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
         [{ text: "Серверы", callback_data: "servers" }],
@@ -321,12 +332,54 @@ export class Bot {
       `Админка.\nНовых заявок: ${pendingCount}`,
       keyboard([
         [{ text: `Заявки на доступ (${pendingCount})`, callback_data: "pending_users" }],
+        [{ text: "Диалоги участников", callback_data: "conversation_users" }],
         [{ text: "Баеры", callback_data: "buyers" }],
         [{ text: "Все аккаунты", callback_data: "all_accounts" }],
         [{ text: "Серверы", callback_data: "servers" }],
         [{ text: "Назад", callback_data: "menu" }],
       ]),
     );
+  }
+
+  async recordConversation(chatId, kind, text, options = {}) {
+    try { await this.conversations?.append(chatId, kind, text, options); }
+    catch { console.error("Не удалось записать событие диалога"); }
+  }
+
+  async showConversationUsers(chatId, page) {
+    if (!this.conversations) return this.sendText(chatId, "Журнал диалогов недоступен.", adminBackKeyboard());
+    const users = [...this.storage.listUsers()].sort((a, b) => (a.username || a.telegramId).localeCompare(b.username || b.telegramId));
+    const pages = Math.max(1, Math.ceil(users.length / 8));
+    page = Math.min(page, pages - 1);
+    const rows = users.slice(page * 8, page * 8 + 8).map((user) => [{
+      text: `${user.username ? `@${user.username}` : (user.name || user.telegramId)} (${this.conversations.list(user.telegramId).length})`,
+      callback_data: `conversation:${user.telegramId}:0`,
+    }]);
+    const navigation = [];
+    if (page > 0) navigation.push({ text: "←", callback_data: `conversation_users:${page - 1}` });
+    if (page + 1 < pages) navigation.push({ text: "→", callback_data: `conversation_users:${page + 1}` });
+    if (navigation.length) rows.push(navigation);
+    rows.push([{ text: "В админку", callback_data: "admin" }]);
+    return this.sendText(chatId, `Диалоги участников: страница ${page + 1} из ${pages}.\nИстория ведётся с момента включения, хранится 30 дней (до 2000 событий на человека).\nПроизвольный текст и секреты скрыты. Сообщения о пароле OpsVault отправляет напрямую, поэтому здесь их нет.`, keyboard(rows), true);
+  }
+
+  async showConversation(chatId, targetId, page) {
+    const user = this.storage.getUser(targetId);
+    if (!user || !this.conversations) return this.showConversationUsers(chatId, 0);
+    const events = this.conversations.list(targetId);
+    const pages = Math.max(1, Math.ceil(events.length / 4));
+    page = Math.min(page, pages - 1);
+    const lines = events.slice(page * 4, page * 4 + 4).map((event) => {
+      const label = event.kind === "incoming" ? "Участник" : event.kind === "button" ? "Кнопка" : event.failed ? "Бот: ошибка доставки" : "Бот";
+      return `${new Date(event.at).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" })} · ${label}\n${event.text.slice(0, 700)}`;
+    });
+    const nav = [];
+    if (page > 0) nav.push({ text: "← Новее", callback_data: `conversation:${targetId}:${page - 1}` });
+    if (page + 1 < pages) nav.push({ text: "Старее →", callback_data: `conversation:${targetId}:${page + 1}` });
+    const rows = nav.length ? [nav] : [];
+    rows.push([{ text: "К участникам", callback_data: "conversation_users" }]);
+    const title = user.username ? `@${user.username}` : (user.name || user.telegramId);
+    return this.sendText(chatId, `Диалог ${title} · ${page + 1}/${pages} (МСК)\n\n${lines.join("\n\n") || "Событий пока нет."}`, keyboard(rows), true);
   }
 
   async showPendingUsers(chatId) {
@@ -932,8 +985,8 @@ export class Bot {
     return action();
   }
 
-  async sendText(chatId, text, replyMarkup = undefined) {
-    const extra = replyMarkup ? { reply_markup: replyMarkup } : {};
+  async sendText(chatId, text, replyMarkup = undefined, skipConversationLog = false) {
+    const extra = { ...(replyMarkup ? { reply_markup: replyMarkup } : {}), skipConversationLog };
     return this.telegram.sendMessage(chatId, escapeHtml(text), extra);
   }
 
