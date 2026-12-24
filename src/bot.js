@@ -604,7 +604,7 @@ export class Bot {
     const visibleUsers = users.slice(page * 8, page * 8 + 8);
     const statuses = await this.inspectOpsvaultUsers(visibleUsers);
     const rows = visibleUsers.map((user) => [{
-      text: `${opsvaultStatusIcon(statuses.get(user.telegramId))} ${formatUserShort(user)}${user.status === "pending" && !archived ? " (ожидает подтверждения)" : user.status !== "active" && !archived ? " (доступ отключён)" : ""}`, callback_data: `buyer:${user.telegramId}`,
+      text: `${opsvaultStatusIcon(statuses.get(user.telegramId))} ${formatUserShort(user)}${user.role === "admin" ? " (админ бота)" : ""}${user.status === "pending" && !archived ? " (ожидает подтверждения)" : user.status !== "active" && !archived ? " (доступ отключён)" : ""}`, callback_data: `buyer:${user.telegramId}`,
     }]);
     const nav = [];
     const prefix = archived ? "archived_users" : "buyers";
@@ -631,7 +631,7 @@ export class Bot {
     rows.push([{ text: "Назад", callback_data: buyer.status === "archived" ? "archived_users" : "buyers" }]);
     return this.sendText(
       chatId,
-      [`Пользователь: ${formatUserShort(buyer)}`, `ID: ${buyer.telegramId}`, `Статус бота: ${buyer.status === "active" ? "активен" : buyer.status === "archived" ? "в архиве" : "ожидает подтверждения"}`, `OpsVault: ${opsvaultStatusText(status)}`, `Теги: ${(buyer.tags || []).join(", ") || "нет"}`, `Аккаунтов: ${accounts.length}`].join("\n"),
+      [`Пользователь: ${formatUserShort(buyer)}`, `ID: ${buyer.telegramId}`, `Роль в боте: ${buyer.role === "admin" ? "администратор" : "пользователь"}`, `Статус бота: ${buyer.status === "active" ? "активен" : buyer.status === "archived" ? "в архиве" : "ожидает подтверждения"}`, `OpsVault: ${opsvaultStatusText(status)}`, `Теги: ${(buyer.tags || []).join(", ") || "нет"}`, `Аккаунтов: ${accounts.length}`].join("\n"),
       keyboard(rows),
     );
   }

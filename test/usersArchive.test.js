@@ -30,10 +30,15 @@ test("live OpsVault status appears in list and card; failed lookup is unknown", 
   await f.callback("1", "buyers");
   const list = f.sent.at(-1);
   assert.doesNotMatch(list.text, /статус неизвестен/);
+  assert.match(list.extra.reply_markup.inline_keyboard.flat().find((button) => button.callback_data === "buyer:1").text, /админ бота/);
+  assert.doesNotMatch(list.extra.reply_markup.inline_keyboard.flat().find((button) => button.callback_data === "buyer:2").text, /админ бота/);
   assert.match(list.extra.reply_markup.inline_keyboard.flat().find((button) => button.callback_data === "buyer:2").text, /✅/);
   assert.match(list.extra.reply_markup.inline_keyboard.flat().find((button) => button.callback_data === "buyer:3").text, /ожидает подтверждения/);
   await f.callback("1", "buyer:2");
   assert.match(f.sent.at(-1).text, /OpsVault: подключён \(ops-user\)/);
+  assert.match(f.sent.at(-1).text, /Роль в боте: пользователь/);
+  await f.callback("1", "buyer:1");
+  assert.match(f.sent.at(-1).text, /Роль в боте: администратор/);
   f.identity.inspect = async () => { throw new Error("offline"); };
   await f.callback("1", "buyer:2");
   assert.match(f.sent.at(-1).text, /OpsVault: неизвестно/);
