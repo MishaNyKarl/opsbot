@@ -312,7 +312,6 @@ export class Bot {
           [{ text: "Админка", callback_data: "admin" }],
           [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
           [{ text: "Серверы", callback_data: "servers" }],
-          [{ text: "Проверить сейчас", callback_data: "check_my" }],
           [{ text: "Помощь", callback_data: "help" }],
         ]),
       );
@@ -336,7 +335,6 @@ export class Bot {
       keyboard([
         [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
         [{ text: "Серверы", callback_data: "servers" }],
-        [{ text: "Проверить сейчас", callback_data: "check_my" }],
         [{ text: "Помощь", callback_data: "help" }],
       ]),
     );
