@@ -9,10 +9,12 @@ const OUTAGE_CONFIRMATION_CHECKS = 10;
 const OUTAGE_CONFIRMATION_INTERVAL_MS = 60 * 1000;
 
 export class ServerMonitor {
-  constructor({ storage, telegram }) {
+  constructor({ storage, telegram, identity }) {
     this.storage = storage;
     this.telegram = telegram;
+    this.identity = identity;
     this.running = false;
+    this.pendingFlushRunning = false;
   }
 
   async checkAll() {
@@ -125,17 +127,7 @@ export class ServerMonitor {
   }
 
   async notifyStatusChange(server, status, error) {
-    const message =
-      status === "down"
-        ? [
-            "Alert: сервер недоступен",
-            `Сервер: ${server.name}`,
-            `Host: ${server.host}`,
-            error ? `Ошибка: ${error}` : null,
-          ]
-            .filter(Boolean)
-            .join("\n")
-        : ["Сервер восстановился", `Сервер: ${server.name}`, `Host: ${server.host}`].join("\n");
+    const message = formatServerAlert(server, status, error);
 
     const recipients = new Set();
     for (const user of this.storage.listUsers()) {
@@ -146,16 +138,68 @@ export class ServerMonitor {
       if (user?.status === "active") recipients.add(user.telegramId);
     }
 
-    await Promise.all([...recipients].map((chatId) => this.safeSend(chatId, message)));
+    await Promise.all([...recipients].map(async (chatId) => {
+      const user = this.storage.getUser(chatId);
+      if (server.opsvaultId) {
+        if (!user) return;
+        if (!this.identity?.configured) { await this.storage.queueServerAlert(chatId, server.id, status); return; }
+        try {
+          const data = await this.identity.resources(user);
+          if (!Array.isArray(data.servers)) throw new Error("Invalid OpsVault server list");
+          if (!data.servers.some((item) => item.id === server.opsvaultId)) return;
+        } catch (error) {
+          if (error.status !== 403) await this.storage.queueServerAlert(chatId, server.id, status);
+          return;
+        }
+      } else if (user?.role !== "admin") return;
+      const currentUser = this.storage.getUser(chatId);
+      const currentServer = this.storage.getServer(server.id);
+      if (!currentUser || currentUser.status !== "active" || !currentServer || (currentUser.role !== "admin" && !(currentServer.subscribers ?? []).includes(chatId))) return;
+      await this.safeSend(chatId, message);
+    }));
+  }
+
+  async flushPendingAlerts() {
+    if (this.pendingFlushRunning || !this.identity?.configured) return;
+    this.pendingFlushRunning = true;
+    try {
+      const pending = this.storage.listPendingServerAlerts().map((item) => ({ ...item }));
+      for (const item of pending) {
+        const user = this.storage.getUser(item.telegramId);
+        const server = this.storage.getServer(item.serverId);
+        const discard = () => this.storage.removePendingServerAlert(item.telegramId, item.serverId, item.revision);
+        if (!user || user.status !== "active" || !server || !server.opsvaultId || (user.role !== "admin" && !(server.subscribers ?? []).includes(item.telegramId))) { await discard(); continue; }
+        let data;
+        try { data = await this.identity.resources(user); }
+        catch (error) { if (error.status === 403) await discard(); continue; }
+        const currentUser = this.storage.getUser(item.telegramId);
+        const currentServer = this.storage.getServer(item.serverId);
+        if (!currentUser || currentUser.status !== "active" || !currentServer || !currentServer.opsvaultId || (currentUser.role !== "admin" && !(currentServer.subscribers ?? []).includes(item.telegramId))) { await discard(); continue; }
+        if (!Array.isArray(data.servers)) continue;
+        if (!data.servers.some((entry) => entry.id === currentServer.opsvaultId)) { await discard(); continue; }
+        const current = this.storage.listPendingServerAlerts().find((entry) => entry.telegramId === item.telegramId && entry.serverId === item.serverId);
+        if (!current || current.revision !== item.revision) continue;
+        if ((currentServer.lastStatus === "up" || currentServer.lastStatus === "down") && currentServer.lastStatus !== item.status) { await discard(); continue; }
+        if (await this.safeSend(item.telegramId, formatServerAlert(currentServer, item.status, currentServer.lastError))) await discard();
+      }
+    } finally { this.pendingFlushRunning = false; }
   }
 
   async safeSend(chatId, text) {
     try {
       await this.telegram.sendMessage(chatId, escapeHtml(text));
+      return true;
     } catch (error) {
       console.error(`Failed to send server alert to ${chatId}:`, error.message);
+      return false;
     }
   }
+}
+
+function formatServerAlert(server, status, error) {
+  return status === "down"
+    ? ["Alert: сервер недоступен", `Сервер: ${server.name}`, `Host: ${server.host}`, error ? `Ошибка: ${error}` : null].filter(Boolean).join("\n")
+    : ["Сервер восстановился", `Сервер: ${server.name}`, `Host: ${server.host}`].join("\n");
 }
 
 async function pingHost(host) {

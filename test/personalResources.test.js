@@ -1,0 +1,210 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Bot } from "../src/bot.js";
+import { ServerMonitor } from "../src/serverMonitor.js";
+import { SecretMessages } from "../src/secretMessages.js";
+import { TelegramClient } from "../src/telegram.js";
+import { Storage } from "../src/storage.js";
+
+function fixture() {
+  const users = [{ telegramId: "1", name: "Employee", username: "employee", role: "buyer", status: "active" }, { telegramId: "2", name: "Admin", username: "admin", role: "admin", status: "active" }];
+  const servers = [{ id: "local-7", opsvaultId: 7, name: "Visible server", host: "192.0.2.7", subscribers: ["1", "2"] }];
+  const allowed = new Set(["1"]), sent = [], queued = [];
+  const storage = {
+    getUser: (id) => users.find((user) => user.telegramId === String(id)),
+    listUsers: () => users,
+    async upsertUser(update) { Object.assign(this.getUser(update.telegramId), update); },
+    listServers: () => servers,
+    getServer: (id) => servers.find((server) => server.id === id),
+    listAccounts: () => [],
+    async subscribeServer() { throw new Error("must not subscribe without access"); },
+  };
+  const identity = {
+    configured: true,
+    async resources(user) { return allowed.has(user.telegramId) ? { services: [{ id: 5, name: "Visible", type: "VPN" }], servers: [{ id: 7, name: "Visible server", host: "192.0.2.7", port: 22, accounts: [{ id: 9, type: "SSH" }] }] } : { services: [], servers: [] }; },
+    async secret(user) { if (!allowed.has(user.telegramId)) throw new Error("Доступ отозван"); return { credentials: { login: "login", password: "private-value" } }; },
+  };
+  const telegram = { async answerCallbackQuery() {}, async deleteMessage() {}, async sendMessage(id, text, extra) { sent.push({ id: String(id), text, extra }); return { message_id: sent.length }; } };
+  const secretMessages = { async add(...args) { queued.push(args); } };
+  const bot = new Bot({ storage, telegram, identity, secretMessages, bootstrapAdminIds: new Set(), serverMonitor: {} });
+  const callback = (id, data) => bot.handleCallback({ id: "q", data, from: { id: Number(id), username: id === "1" ? "employee" : "admin" }, message: { chat: { id: Number(id), type: "private" } } });
+  return { bot, users, servers, sent, queued, allowed, identity, storage, telegram, callback };
+}
+
+test("personal lists and old server buttons require live OpsVault permissions, even for bot admins", async () => {
+  const f = fixture();
+  await f.callback("1", "my_accounts");
+  assert.ok(f.sent.at(-1).extra.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "my_service:5"));
+  await f.callback("1", "servers");
+  assert.ok(f.sent.at(-1).extra.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "my_server:7"));
+  await f.callback("2", "servers");
+  assert.match(f.sent.at(-1).text, /нет доступных серверов/);
+  await f.callback("2", "server:local-7");
+  assert.match(f.sent.at(-1).text, /доступ отозван/);
+  f.allowed.delete("1");
+  await f.callback("1", "server:local-7");
+  assert.match(f.sent.at(-1).text, /доступ отозван/);
+  await f.callback("1", "subscribe_server:local-7");
+  assert.match(f.sent.at(-1).text, /доступ отозван/);
+});
+
+test("secret needs one-time confirmation and is sent protected without conversation logging", async () => {
+  const f = fixture();
+  await f.callback("1", "secret:service:5");
+  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
+  await f.callback("1", confirm);
+  const message = f.sent.find((item) => item.text.includes("private-value"));
+  assert.equal(message.id, "1");
+  assert.equal(message.extra.protect_content, true);
+  assert.equal(message.extra.skipConversationLog, true);
+  assert.equal(f.queued.length, 1);
+  await f.callback("1", confirm);
+  assert.equal(f.sent.filter((item) => item.text.includes("private-value")).length, 1);
+});
+
+test("Telegram client does not write secret messages to the conversation log", async () => {
+  const logged = [], payloads = [];
+  const telegram = new TelegramClient("test", { storage: { getUser: () => ({}) }, conversations: { async append(...args) { logged.push(args); } } });
+  telegram.call = async (_method, payload) => { payloads.push(payload); return { message_id: 1 }; };
+  await telegram.sendMessage("1", "private-value", { skipConversationLog: true, protect_content: true });
+  assert.equal(logged.length, 0);
+  assert.equal(payloads[0].protect_content, true);
+  assert.equal("skipConversationLog" in payloads[0], false);
+});
+
+test("long SSH keys are split into protected messages and all parts are scheduled for deletion", async () => {
+  const f = fixture();
+  f.identity.secret = async () => ({ credentials: { login: "root", password: "", ssh_key: "x".repeat(5500) } });
+  await f.callback("1", "secret:server:9");
+  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
+  await f.callback("1", confirm);
+  const parts = f.sent.filter((item) => item.extra?.protect_content);
+  assert.equal(parts.length, 3);
+  assert.equal(f.queued.length, 3);
+  assert.ok(parts.every((part) => part.extra.skipConversationLog && part.text.length < 3000));
+});
+
+test("secret permission revoked after preview is rechecked before delivery", async () => {
+  const f = fixture();
+  await f.callback("1", "secret:server:9");
+  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
+  f.allowed.delete("1");
+  await f.callback("1", confirm);
+  assert.match(f.sent.at(-1).text, /Проверьте доступ/);
+  assert.equal(f.sent.some((item) => item.text.includes("private-value")), false);
+});
+
+test("permission revoked during the secret request prevents Telegram delivery", async () => {
+  const f = fixture();
+  f.identity.secret = async () => {
+    f.allowed.delete("1");
+    return { credentials: { login: "login", password: "private-value" } };
+  };
+  await f.callback("1", "secret:service:5");
+  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
+  await f.callback("1", confirm);
+  assert.match(f.sent.at(-1).text, /Доступ к аккаунту отозван/);
+  assert.equal(f.sent.some((item) => item.text.includes("private-value")), false);
+});
+
+test("if cleanup cannot be scheduled, bot tries to delete the secret immediately", async () => {
+  const f = fixture();
+  const deleted = [];
+  f.bot.secretMessages.add = async () => { throw new Error("disk unavailable"); };
+  f.telegram.deleteMessage = async (...args) => { deleted.push(args); };
+  await f.callback("1", "secret:service:5");
+  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
+  await f.callback("1", confirm);
+  assert.equal(deleted.length, 1);
+  assert.match(f.sent.at(-1).text, /удалите сообщение вручную/);
+});
+
+test("server alerts do not go to subscribers or bot admins without live server access", async () => {
+  const f = fixture();
+  const monitor = new ServerMonitor({ storage: f.storage, telegram: f.telegram, identity: f.identity });
+  await monitor.notifyStatusChange(f.servers[0], "down", null);
+  assert.deepEqual(f.sent.map((item) => item.id), ["1"]);
+  f.sent.length = 0;
+  f.allowed.delete("1");
+  await monitor.notifyStatusChange(f.servers[0], "down", null);
+  assert.equal(f.sent.length, 0);
+});
+
+test("server alerts wait for OpsVault and are retried only after a fresh access check", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "opsbot-pending-alerts-"));
+  try {
+    const storage = new Storage(path.join(dir, "data.json")); await storage.load();
+    await storage.upsertUser({ telegramId: "1", status: "active", role: "buyer" });
+    await storage.syncOpsvaultServers([{ id: 7, name: "Server", host: "192.0.2.7" }]);
+    const server = storage.listServers()[0];
+    await storage.subscribeServer(server.id, "1");
+    await storage.updateServer(server.id, { lastStatus: "down" });
+    let online = false, permitted = true;
+    const identity = { configured: true, async resources() { if (!online) throw new Error("offline"); return { servers: permitted ? [{ id: 7 }] : [] }; } };
+    const sent = [];
+    const telegram = { async sendMessage(id, text) { sent.push({ id, text }); } };
+    const monitor = new ServerMonitor({ storage, telegram, identity });
+    await monitor.notifyStatusChange(server, "down", null);
+    assert.equal(storage.listPendingServerAlerts().length, 1);
+    assert.equal(sent.length, 0);
+    const restored = new Storage(path.join(dir, "data.json")); await restored.load();
+    assert.equal(restored.listPendingServerAlerts().length, 1);
+    online = true;
+    await monitor.flushPendingAlerts();
+    assert.equal(sent.length, 1);
+    assert.equal(storage.listPendingServerAlerts().length, 0);
+    online = false;
+    await monitor.notifyStatusChange(server, "down", null);
+    online = true; permitted = false;
+    await monitor.flushPendingAlerts();
+    assert.equal(sent.length, 1);
+    assert.equal(storage.listPendingServerAlerts().length, 0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a later queued server state is not removed by completion of an older attempt", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "opsbot-pending-race-"));
+  try {
+    const storage = new Storage(path.join(dir, "data.json")); await storage.load();
+    await storage.queueServerAlert("1", "server", "down");
+    const old = { ...storage.listPendingServerAlerts()[0] };
+    await storage.queueServerAlert("1", "server", "up");
+    await storage.removePendingServerAlert("1", "server", old.revision);
+    assert.equal(storage.listPendingServerAlerts()[0].status, "up");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("secret deletion queue persists only message IDs and retries across restarts", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "opsbot-delete-"));
+  try {
+    const file = path.join(dir, "deletions.json"), deleted = [];
+    const telegram = { async deleteMessage(id, messageId) { deleted.push([id, messageId]); } };
+    const q = new SecretMessages(file, telegram); await q.load(); await q.add("1", 33);
+    q.entries[0].deleteAfter = 0; await q.save();
+    assert.doesNotMatch(await readFile(file, "utf8"), /private-value|password|login/);
+    const restored = new SecretMessages(file, telegram); await restored.load(); await restored.drain();
+    assert.deepEqual(deleted, [["1", 33]]);
+    assert.deepEqual(restored.entries, []);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("failed secret deletion warns the recipient and retries later", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "opsbot-delete-fail-"));
+  try {
+    const warnings = [];
+    const telegram = { async deleteMessage() { throw new Error("network error"); }, async sendMessage(...args) { warnings.push(args); } };
+    const q = new SecretMessages(path.join(dir, "deletions.json"), telegram);
+    await q.load(); await q.add("1", 33);
+    q.entries[0].deleteAfter = 0;
+    await q.drain();
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][1], /удалите его вручную/i);
+    assert.ok(q.entries[0].deleteAfter > Date.now());
+    q.entries[0].deleteAfter = 0;
+    await q.drain();
+    assert.equal(warnings.length, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

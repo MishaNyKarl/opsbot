@@ -56,6 +56,10 @@ export class TelegramClient {
       show_alert: false,
     });
   }
+
+  async deleteMessage(chatId, messageId) {
+    return this.call("deleteMessage", { chat_id: chatId, message_id: messageId });
+  }
 }
 
 export function escapeHtml(value) {

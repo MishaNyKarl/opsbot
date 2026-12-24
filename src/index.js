@@ -8,6 +8,7 @@ import { OpsvaultIdentity } from "./opsvaultIdentity.js";
 import { OpsvaultServerSync, SERVER_SYNC_INTERVAL_MS } from "./opsvaultServers.js";
 import { Storage } from "./storage.js";
 import { TelegramClient } from "./telegram.js";
+import { SecretMessages } from "./secretMessages.js";
 
 const config = getConfig();
 const storage = new Storage(config.dataFile);
@@ -26,15 +27,26 @@ const conversations = new ConversationLog(path.join(path.dirname(config.dataFile
 await conversations.load();
 setInterval(() => conversations.prune().catch(() => console.error("Не удалось очистить журнал диалогов")), 24 * 60 * 60 * 1000);
 const telegram = new TelegramClient(config.telegramToken, { conversations, storage });
+const identity = new OpsvaultIdentity({ baseUrl: config.opsvaultBaseUrl, secret: config.opsbotIntegrationSecret });
+let secretMessages = new SecretMessages(path.join(path.dirname(config.dataFile), "secret-message-deletions.json"), telegram);
+try {
+  await secretMessages.load();
+  await secretMessages.drain();
+  setInterval(() => secretMessages?.drain().catch(() => console.error("Не удалось обработать удаление секретных сообщений")), 10000);
+} catch {
+  console.error("Выдача секретов отключена: очередь удаления недоступна.");
+  secretMessages = null;
+}
 const monitor = new Monitor({ storage, telegram });
-const serverMonitor = new ServerMonitor({ storage, telegram });
+const serverMonitor = new ServerMonitor({ storage, telegram, identity });
 const bot = new Bot({
   storage,
   telegram,
   conversations,
   monitor,
   serverMonitor,
-  identity: new OpsvaultIdentity({ baseUrl: config.opsvaultBaseUrl, secret: config.opsbotIntegrationSecret }),
+  identity,
+  secretMessages,
   bootstrapAdminIds: config.adminIds,
 });
 
@@ -47,6 +59,9 @@ monitor.checkAll().catch((error) => console.error("Initial monitor error:", erro
 setInterval(() => {
   serverMonitor.checkAll().catch((error) => console.error("Scheduled server ping error:", error));
 }, SERVER_PING_INTERVAL_MS);
+setInterval(() => {
+  serverMonitor.flushPendingAlerts().catch(() => console.error("Не удалось обработать отложенные серверные уведомления"));
+}, 5 * 60 * 1000);
 
 const serverSync = new OpsvaultServerSync({ storage, baseUrl: config.opsvaultBaseUrl, apiKey: config.opsvaultApiKey });
 if (config.opsvaultApiKey) {
@@ -57,6 +72,7 @@ if (config.opsvaultApiKey) {
   console.warn("OpsVault server sync disabled: OPSVAULT_API_KEY is not configured.");
 }
 serverMonitor.checkAll().catch((error) => console.error("Initial server ping error:", error));
+serverMonitor.flushPendingAlerts().catch(() => console.error("Не удалось обработать отложенные серверные уведомления"));
 
 console.log(`Opsbot запущен. Интервал проверки сервисов: ${Math.round(config.checkIntervalMs / 60000)} мин. Интервал ping: ${Math.round(SERVER_PING_INTERVAL_MS / 60000)} мин.`);
 await bot.startPolling();

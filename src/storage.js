@@ -1,11 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 
 const DEFAULT_DATA = {
   users: [],
   accounts: [],
   servers: [],
   sentAlerts: [],
+  pendingServerAlerts: [],
   meta: {
     version: 1,
   },
@@ -177,6 +179,23 @@ export class Storage {
 
   getServer(serverId) {
     return this.listServers({ serverId })[0];
+  }
+
+  listPendingServerAlerts() {
+    return this.data.pendingServerAlerts;
+  }
+
+  async queueServerAlert(telegramId, serverId, status) {
+    const id = String(telegramId);
+    const pending = this.data.pendingServerAlerts.find((item) => item.telegramId === id && item.serverId === serverId);
+    if (pending) Object.assign(pending, { status, revision: randomUUID(), updatedAt: new Date().toISOString() });
+    else this.data.pendingServerAlerts.push({ telegramId: id, serverId, status, revision: randomUUID(), updatedAt: new Date().toISOString() });
+    await this.save();
+  }
+
+  async removePendingServerAlert(telegramId, serverId, revision) {
+    this.data.pendingServerAlerts = this.data.pendingServerAlerts.filter((item) => !(item.telegramId === String(telegramId) && item.serverId === serverId && item.revision === revision));
+    await this.save();
   }
 
   async addServer(input) {

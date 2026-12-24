@@ -14,11 +14,17 @@ export class OpsvaultIdentity {
       body: JSON.stringify(payload),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || "OpsVault временно недоступен.");
+    if (!response.ok) {
+      const error = new Error(data.detail || "OpsVault временно недоступен.");
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }
   status(user) { return this.call("link/status", this.identity(user)); }
   inspect(users) { return this.call("link/inspect", { telegram_ids: users.map((user) => Number(user.telegramId)) }); }
+  resources(user) { return this.call("resources", this.identity(user)); }
+  secret(user, kind, targetId) { return this.call("secret", { ...this.identity(user), kind, target_id: Number(targetId) }); }
   start(user) { return this.call("link/start", this.identity(user)); }
   register(user) { return this.call("register", { ...this.identity(user), ...user.opsvaultDraft }); }
   identity(user) { return { telegram_id: Number(user.telegramId), telegram_username: user.username || "" }; }

@@ -11,13 +11,15 @@ const SERVICE_NAMES = {
 };
 
 export class Bot {
-  constructor({ storage, telegram, conversations, monitor, serverMonitor, identity, bootstrapAdminIds }) {
+  constructor({ storage, telegram, conversations, monitor, serverMonitor, identity, secretMessages, bootstrapAdminIds }) {
     this.conversations = conversations;
     this.storage = storage;
     this.telegram = telegram;
     this.monitor = monitor;
     this.serverMonitor = serverMonitor;
     this.identity = identity;
+    this.secretMessages = secretMessages;
+    this.secretConfirmations = new Map();
     this.bootstrapAdminIds = bootstrapAdminIds;
     this.offset = 0;
     this.pendingInputs = new Map();
@@ -101,6 +103,7 @@ export class Bot {
     this.pendingInputs.delete(chatId);
     if (this.storage.getUser(userId)?.status === "archived") return await this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
     if (!data.startsWith("broadcast_send:")) this.broadcastDrafts.delete(chatId);
+    if (!data.startsWith("secret_confirm:")) this.secretConfirmations.delete(chatId);
 
     try {
       if (data === "ops_link") return await this.beginOpsvaultLink(chatId, userId);
@@ -110,6 +113,12 @@ export class Bot {
       if (data === "menu") return await this.showMainMenu(chatId, userId);
       if (data === "help") return await this.showHelp(chatId, userId);
       if (data === "servers") return await this.showServers(chatId, userId);
+      if (/^my_servers:\d+$/.test(data)) return await this.showServers(chatId, userId, Number(data.split(":")[1]));
+      if (/^my_server:\d+(?::\d+)?$/.test(data)) {
+        const [, id, page = "0"] = data.split(":");
+        return await this.showPersonalServer(chatId, userId, Number(id), Number(page));
+      }
+      if (data === "manual_servers") return await this.adminOnly(chatId, userId, () => this.showManualServers(chatId));
       if (data === "check_servers") return await this.checkVisibleServersNow(chatId, userId);
       if (data === "add_server") return await this.adminOnly(chatId, userId, () => this.askServerData(chatId));
       if (data.startsWith("server:")) {
@@ -131,6 +140,14 @@ export class Bot {
         return await this.adminOnly(chatId, userId, () => this.removeServer(chatId, data.slice("confirm_remove_server:".length)));
       }
       if (data === "my_accounts") return await this.showBuyerAccounts(chatId, userId);
+      if (/^my_accounts:\d+$/.test(data)) return await this.showBuyerAccounts(chatId, userId, Number(data.split(":")[1]));
+      if (/^my_service:\d+$/.test(data)) return await this.showPersonalService(chatId, userId, Number(data.split(":")[1]));
+      if (data === "monitored_accounts") return await this.showMonitoredAccounts(chatId, userId);
+      if (/^secret:(service|server):\d+$/.test(data)) {
+        const [, kind, id] = data.split(":");
+        return await this.askSecretConfirmation(chatId, userId, kind, Number(id));
+      }
+      if (/^secret_confirm:[a-f0-9]{16}$/.test(data)) return await this.revealSecret(chatId, userId, data.split(":")[1]);
       if (data === "check_my") return await this.runManualCheck(chatId, userId);
       if (data === "expired_my") return await this.runManualCheck(chatId, userId, null, { showExpired: true });
       if (data.startsWith("check_account:")) {
@@ -311,7 +328,7 @@ export class Bot {
         keyboard([
           [{ text: "Админка", callback_data: "admin" }],
           [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
-          [{ text: "Серверы", callback_data: "servers" }],
+          [{ text: "Мои серверы", callback_data: "servers" }],
           [{ text: "Помощь", callback_data: "help" }],
         ]),
       );
@@ -334,7 +351,7 @@ export class Bot {
       "Главное меню баера.",
       keyboard([
         [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
-        [{ text: "Серверы", callback_data: "servers" }],
+        [{ text: "Мои серверы", callback_data: "servers" }],
         [{ text: "Помощь", callback_data: "help" }],
       ]),
     );
@@ -343,9 +360,11 @@ export class Bot {
   async showHelp(chatId, userId) {
     const user = this.storage.getUser(userId);
     const text = [
-      "Бот следит за балансами и сроками окончания сервисов.",
+      "Бот показывает доступные вам аккаунты и серверы OpsVault и следит за состоянием подключённых сервисов.",
       "",
-      "Баер видит свои аккаунты и может запустить ручную проверку.",
+      "В разделе «Мои аккаунты» доступны ваши сервисы OpsVault и отдельный раздел мониторинга бота.",
+      "В разделе «Мои серверы» показаны серверы по вашим правам OpsVault.",
+      "Секреты выдаются после подтверждения; бот попытается удалить сообщение через минуту.",
       "Админ подтверждает пользователей, добавляет аккаунты и задает пороги уведомлений.",
       "",
       "Почти все действия доступны кнопками. Текстом нужно отправлять только API-ключи, названия и числа порогов.",
@@ -369,6 +388,7 @@ export class Bot {
         [{ text: "Пользователи", callback_data: "buyers" }],
         [{ text: "Все аккаунты", callback_data: "all_accounts" }],
         [{ text: "Серверы", callback_data: "servers" }],
+        [{ text: "Ручные серверы бота", callback_data: "manual_servers" }],
         [{ text: "Назад", callback_data: "menu" }],
       ]),
     );
@@ -651,6 +671,7 @@ export class Bot {
     await this.storage.upsertUser({ telegramId: targetId, status: "archived", opsvaultDraft: null });
     this.pendingInputs.delete(targetId);
     this.broadcastDrafts.delete(targetId);
+    this.secretConfirmations.delete(targetId);
     return this.sendText(chatId, `${formatUserShort(user)} отправлен в архив.`, keyboard([[{ text: "Пользователи", callback_data: "buyers" }, { text: "Архив", callback_data: "archived_users" }]]));
   }
 
@@ -700,40 +721,76 @@ export class Bot {
     );
   }
 
-  async showServers(chatId, userId) {
+  async personalResources(userId) {
     const user = this.storage.getUser(userId);
-    if (user.status !== "active") return this.sendText(chatId, "Доступ еще не подтвержден.", mainMenuKeyboard());
+    if (!user || user.status !== "active") throw new Error("Доступ к боту ещё не подтверждён.");
+    if (!this.identity?.configured) throw new Error("Связь с OpsVault не настроена.");
+    const data = await this.identity.resources(user);
+    if (!Array.isArray(data.services) || !Array.isArray(data.servers)) throw new Error("Не удалось получить данные OpsVault.");
+    return data;
+  }
 
-    const servers = this.storage.listServers();
-    const rows = servers.map((server) => [
-      {
-        text: `${serverStatusIcon(server)} ${server.name} (${server.host})`,
-        callback_data: `server:${server.id}`,
-      },
-    ]);
-
-    if (servers.length) {
-      rows.push([{ text: "Проверить все серверы", callback_data: "check_servers" }]);
-    }
-    if (user.role === "admin") {
-      rows.push([{ text: "Добавить сервер", callback_data: "add_server" }]);
-    }
+  async showServers(chatId, userId, page = 0) {
+    const { servers } = await this.personalResources(userId);
+    const pages = Math.max(1, Math.ceil(servers.length / 8));
+    page = Math.min(page, pages - 1);
+    const rows = servers.slice(page * 8, page * 8 + 8).map((server) => [{
+      text: `${String(server.name).slice(0, 60)} (${server.host})`, callback_data: `my_server:${server.id}`,
+    }]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "←", callback_data: `my_servers:${page - 1}` });
+    if (page + 1 < pages) nav.push({ text: "→", callback_data: `my_servers:${page + 1}` });
+    if (nav.length) rows.push(nav);
     rows.push([{ text: "Назад", callback_data: "menu" }]);
+    return this.sendText(chatId, servers.length ? `Мои серверы OpsVault (${page + 1}/${pages}):` : "У вас нет доступных серверов в OpsVault.", keyboard(rows));
+  }
 
-    return this.sendText(
-      chatId,
-      servers.length
-        ? "Серверы для ping-мониторинга:"
-        : "Серверов пока нет. Админ может добавить первый сервер.",
-      keyboard(rows),
-    );
+  async showManualServers(chatId) {
+    const servers = this.storage.listServers().filter((server) => !server.opsvaultId);
+    const rows = servers.map((server) => [{ text: `${serverStatusIcon(server)} ${server.name} (${server.host})`, callback_data: `server:${server.id}` }]);
+    rows.push([{ text: "Добавить сервер", callback_data: "add_server" }]);
+    rows.push([{ text: "В админку", callback_data: "admin" }]);
+    return this.sendText(chatId, servers.length ? "Ручные серверы бота:" : "Ручных серверов бота нет.", keyboard(rows));
+  }
+
+  async showPersonalServer(chatId, userId, serverId, page = 0) {
+    const { servers } = await this.personalResources(userId);
+    const server = servers.find((item) => item.id === serverId);
+    if (!server) return this.sendText(chatId, "Сервер не найден или доступ отозван.", keyboard([[{ text: "Мои серверы", callback_data: "servers" }]]));
+    const monitored = this.storage.listServers().find((item) => item.opsvaultId === serverId);
+    const accounts = Array.isArray(server.accounts) ? server.accounts : [];
+    const pages = Math.max(1, Math.ceil(accounts.length / 8));
+    page = Math.min(page, pages - 1);
+    const rows = accounts.slice(page * 8, page * 8 + 8).map((account) => [{
+      text: `Получить доступ: ${String(account.type).slice(0, 40)} #${account.id}`, callback_data: `secret:server:${account.id}`,
+    }]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "←", callback_data: `my_server:${serverId}:${page - 1}` });
+    if (page + 1 < pages) nav.push({ text: "→", callback_data: `my_server:${serverId}:${page + 1}` });
+    if (nav.length) rows.push(nav);
+    if (monitored) {
+      rows.push([{ text: "Проверить сейчас", callback_data: `check_server:${monitored.id}` }]);
+      const subscribed = (monitored.subscribers ?? []).includes(String(userId));
+      rows.push([{ text: subscribed ? "Отписаться от алертов" : "Подписаться на алерты", callback_data: `${subscribed ? "unsubscribe_server" : "subscribe_server"}:${monitored.id}` }]);
+    }
+    rows.push([{ text: "Открыть в OpsVault", url: `https://portalwiki.club/vault/servers/?server=${serverId}` }]);
+    rows.push([{ text: "Мои серверы", callback_data: "servers" }]);
+    return this.sendText(chatId, [`Сервер: ${server.name}`, `Host: ${server.host}`, `SSH-порт: ${server.port}`, `Доступы: ${page + 1}/${pages}`, monitored ? `Статус: ${formatServerStatus(monitored)}` : "Мониторинг бота для этого сервера не настроен."].join("\n"), keyboard(rows));
+  }
+
+  async canAccessMonitoredServer(userId, server, resources = null) {
+    const user = this.storage.getUser(userId);
+    if (!user || user.status !== "active" || !server) return false;
+    if (!server.opsvaultId) return user.role === "admin";
+    const data = resources || await this.personalResources(userId);
+    return data.servers.some((item) => item.id === server.opsvaultId);
   }
 
   async showServerCard(chatId, userId, serverId) {
     const user = this.storage.getUser(userId);
     const server = this.storage.getServer(serverId);
-    if (!server) throw new Error("Сервер не найден.");
     if (user.status !== "active") return this.sendText(chatId, "Доступ еще не подтвержден.", mainMenuKeyboard());
+    if (!await this.canAccessMonitoredServer(userId, server)) return this.sendText(chatId, "Сервер не найден или доступ отозван.", mainMenuKeyboard());
 
     const isAdmin = user.role === "admin";
     const isSubscribed = (server.subscribers ?? []).includes(String(userId));
@@ -746,7 +803,7 @@ export class Bot {
     if (isAdmin && !server.opsvaultId) {
       rows.push([{ text: "Удалить сервер", callback_data: `remove_server:${server.id}` }]);
     }
-    rows.push([{ text: "Назад", callback_data: "servers" }]);
+    rows.push([{ text: "Назад", callback_data: server.opsvaultId ? `my_server:${server.opsvaultId}` : "manual_servers" }]);
 
     return this.sendText(
       chatId,
@@ -775,13 +832,14 @@ export class Bot {
         "Например:",
         "proxy-1 192.0.2.10",
       ].join("\n"),
-      keyboard([[{ text: "Отмена", callback_data: "servers" }]]),
+      keyboard([[{ text: "Отмена", callback_data: "manual_servers" }]]),
     );
   }
 
   async subscribeServer(chatId, userId, serverId) {
     const user = this.storage.getUser(userId);
     if (user.status !== "active") return this.sendText(chatId, "Доступ еще не подтвержден.", mainMenuKeyboard());
+    if (!await this.canAccessMonitoredServer(userId, this.storage.getServer(serverId))) return this.sendText(chatId, "Сервер не найден или доступ отозван.", mainMenuKeyboard());
     await this.storage.subscribeServer(serverId, userId);
     return this.sendText(
       chatId,
@@ -793,6 +851,7 @@ export class Bot {
   async unsubscribeServer(chatId, userId, serverId) {
     const user = this.storage.getUser(userId);
     if (user.status !== "active") return this.sendText(chatId, "Доступ еще не подтвержден.", mainMenuKeyboard());
+    if (!await this.canAccessMonitoredServer(userId, this.storage.getServer(serverId))) return this.sendText(chatId, "Сервер не найден или доступ отозван.", mainMenuKeyboard());
     await this.storage.unsubscribeServer(serverId, userId);
     return this.sendText(
       chatId,
@@ -803,7 +862,7 @@ export class Bot {
 
   async confirmRemoveServer(chatId, serverId) {
     const server = this.storage.getServer(serverId);
-    if (!server) throw new Error("Сервер не найден.");
+    if (!server || server.opsvaultId) return this.sendText(chatId, "Ручной сервер не найден.", keyboard([[{ text: "В админку", callback_data: "admin" }]]));
     return this.sendText(
       chatId,
       `Удалить сервер?\n${server.name}\n${server.host}`,
@@ -817,8 +876,8 @@ export class Bot {
   async checkServerNow(chatId, userId, serverId) {
     const user = this.storage.getUser(userId);
     const server = this.storage.getServer(serverId);
-    if (!server) throw new Error("Сервер не найден.");
     if (user.status !== "active") return this.sendText(chatId, "Доступ еще не подтвержден.", mainMenuKeyboard());
+    if (!await this.canAccessMonitoredServer(userId, server)) return this.sendText(chatId, "Сервер не найден или доступ отозван.", mainMenuKeyboard());
 
     await this.sendText(chatId, "Пингую сервер...");
     const result = await this.serverMonitor.checkServer(server);
@@ -840,9 +899,10 @@ export class Bot {
     const user = this.storage.getUser(userId);
     if (user.status !== "active") return this.sendText(chatId, "Доступ еще не подтвержден.", mainMenuKeyboard());
 
+    const resources = await this.personalResources(userId);
     const servers = this.storage.listServers().filter((server) => {
-      if (user.role === "admin") return true;
-      return (server.subscribers ?? []).includes(String(userId));
+      const permitted = server.opsvaultId ? resources.servers.some((item) => item.id === server.opsvaultId) : user.role === "admin";
+      return permitted && (user.role === "admin" || (server.subscribers ?? []).includes(String(userId)));
     });
 
     if (!servers.length) {
@@ -877,11 +937,95 @@ export class Bot {
   }
 
   async removeServer(chatId, serverId) {
+    const existing = this.storage.getServer(serverId);
+    if (!existing || existing.opsvaultId) return this.sendText(chatId, "Ручной сервер не найден.", keyboard([[{ text: "В админку", callback_data: "admin" }]]));
     const server = await this.storage.removeServer(serverId);
     return this.sendText(chatId, `Сервер удален: ${server.name}`, keyboard([[{ text: "К серверам", callback_data: "servers" }]]));
   }
 
-  async showBuyerAccounts(chatId, userId) {
+  async showBuyerAccounts(chatId, userId, page = 0) {
+    let services;
+    try { ({ services } = await this.personalResources(userId)); }
+    catch {
+      return this.sendText(chatId, "Не удалось получить аккаунты OpsVault. Проверьте связь с OpsVault и попробуйте позже.", keyboard([
+        [{ text: "Связать OpsVault", callback_data: "ops_link" }],
+        [{ text: "Мониторинг аккаунтов бота", callback_data: "monitored_accounts" }],
+        [{ text: "В меню", callback_data: "menu" }],
+      ]));
+    }
+    const pages = Math.max(1, Math.ceil(services.length / 8));
+    page = Math.min(page, pages - 1);
+    const rows = services.slice(page * 8, page * 8 + 8).map((service) => [{
+      text: `${String(service.name).slice(0, 65)} · ${String(service.type).slice(0, 25)}`, callback_data: `my_service:${service.id}`,
+    }]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "←", callback_data: `my_accounts:${page - 1}` });
+    if (page + 1 < pages) nav.push({ text: "→", callback_data: `my_accounts:${page + 1}` });
+    if (nav.length) rows.push(nav);
+    rows.push([{ text: "Мониторинг аккаунтов бота", callback_data: "monitored_accounts" }]);
+    rows.push([{ text: "Назад", callback_data: "menu" }]);
+    return this.sendText(chatId, services.length ? `Мои аккаунты OpsVault (${page + 1}/${pages}):` : "У вас нет доступных аккаунтов сервисов в OpsVault.", keyboard(rows));
+  }
+
+  async showPersonalService(chatId, userId, serviceId) {
+    const { services } = await this.personalResources(userId);
+    const service = services.find((item) => item.id === serviceId);
+    if (!service) return this.sendText(chatId, "Аккаунт не найден или доступ отозван.", keyboard([[{ text: "Мои аккаунты", callback_data: "my_accounts" }]]));
+    return this.sendText(chatId, `Аккаунт: ${service.name}\nТип: ${service.type}`, keyboard([
+      [{ text: "Получить логин и пароль", callback_data: `secret:service:${service.id}` }],
+      [{ text: "Открыть в OpsVault", url: `https://portalwiki.club/vault/accounts/?account=${service.id}` }],
+      [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
+    ]));
+  }
+
+  async askSecretConfirmation(chatId, userId, kind, id) {
+    const resources = await this.personalResources(userId);
+    const service = kind === "service" ? resources.services.find((item) => item.id === id) : null;
+    const server = kind === "server" ? resources.servers.find((item) => Array.isArray(item.accounts) && item.accounts.some((account) => account.id === id)) : null;
+    if (!service && !server) return this.sendText(chatId, "Аккаунт не найден или доступ отозван.", mainMenuKeyboard());
+    if (!this.secretMessages) return this.sendText(chatId, "Безопасная выдача временно недоступна.", mainMenuKeyboard());
+    const nonce = randomBytes(8).toString("hex");
+    this.secretConfirmations.set(chatId, { nonce, userId: String(userId), kind, id, expiresAt: Date.now() + 120000 });
+    const label = service ? `Аккаунт: ${service.name}` : `Сервер: ${server.name}, доступ #${id}`;
+    return this.sendText(chatId, `${label}\n\nОтправить секреты в этот личный чат? Бот попытается удалить сообщение через минуту. Чат с ботом хранится в Telegram; получатель может скопировать данные.`, keyboard([
+      [{ text: "Да, получить", callback_data: `secret_confirm:${nonce}` }],
+      [{ text: "Отмена", callback_data: kind === "service" ? `my_service:${id}` : "servers" }],
+    ]));
+  }
+
+  async revealSecret(chatId, userId, nonce) {
+    const pending = this.secretConfirmations.get(chatId);
+    this.secretConfirmations.delete(chatId);
+    if (!pending || pending.nonce !== nonce || pending.userId !== String(userId) || pending.expiresAt < Date.now()) return this.sendText(chatId, "Подтверждение устарело. Откройте аккаунт и запросите секреты заново.", mainMenuKeyboard());
+    const user = this.storage.getUser(userId);
+    if (!user || user.status !== "active" || !this.secretMessages) return this.sendText(chatId, "Безопасная выдача временно недоступна.", mainMenuKeyboard());
+    let result;
+    try { result = await this.identity.secret(user, pending.kind, pending.id); }
+    catch { return this.sendText(chatId, "Не удалось получить секреты. Проверьте доступ к аккаунту в OpsVault и повторите попытку.", mainMenuKeyboard()); }
+    const credentials = result?.credentials;
+    if (!credentials || typeof credentials.login !== "string" || typeof credentials.password !== "string" || (credentials.ssh_key !== undefined && typeof credentials.ssh_key !== "string")) throw new Error("Секреты временно недоступны.");
+    let current;
+    try { current = await this.personalResources(userId); }
+    catch { return this.sendText(chatId, "Не удалось повторно проверить доступ. Секреты не отправлены.", mainMenuKeyboard()); }
+    const stillAllowed = pending.kind === "service" ? current.services.some((item) => item.id === pending.id) : current.servers.some((server) => Array.isArray(server.accounts) && server.accounts.some((account) => account.id === pending.id));
+    if (!stillAllowed) return this.sendText(chatId, "Доступ к аккаунту отозван. Секреты не отправлены.", mainMenuKeyboard());
+    const text = [`Логин: ${credentials.login || "не указан"}`, `Пароль: ${credentials.password || "не указан"}`, credentials.ssh_key ? `SSH-ключ:\n${credentials.ssh_key}` : null].filter(Boolean).join("\n");
+    if (text.length > 16000) return this.sendText(chatId, "Секрет слишком длинный для отправки. Откройте аккаунт в OpsVault.", mainMenuKeyboard());
+    const parts = splitSecret(text, 2500);
+    for (let index = 0; index < parts.length; index += 1) {
+      const body = `${parts.length > 1 ? `Часть ${index + 1}/${parts.length}\n` : ""}${parts[index]}\n\nСообщение будет удалено примерно через минуту.`;
+      let message;
+      try { message = await this.telegram.sendMessage(chatId, escapeHtml(body), { skipConversationLog: true, protect_content: true }); }
+      catch { return this.sendText(chatId, "Не удалось отправить все части секретов. Уже отправленные части будут удалены; проверьте чат.", mainMenuKeyboard()); }
+      try { await this.secretMessages.add(chatId, message?.message_id); }
+      catch {
+        try { if (message?.message_id) await this.telegram.deleteMessage(chatId, message.message_id); } catch {}
+        return this.sendText(chatId, "Не удалось запланировать удаление секретов. Проверьте и удалите сообщение вручную, если оно осталось в чате.", mainMenuKeyboard());
+      }
+    }
+  }
+
+  async showMonitoredAccounts(chatId, userId) {
     const user = this.storage.getUser(userId);
     if (user.status !== "active") return this.sendText(chatId, "Доступ еще не подтвержден.", mainMenuKeyboard());
 
@@ -1003,6 +1147,7 @@ export class Bot {
     }
 
     if (pending.type === "add_server") {
+      if (this.storage.getUser(message.from.id)?.role !== "admin" || this.storage.getUser(message.from.id)?.status !== "active") return this.sendText(chatId, "Этот раздел доступен только администратору.", mainMenuKeyboard());
       const [name, host] = text.split(/\s+/);
       if (!name || !host) {
         await this.sendText(chatId, "Не хватает данных. Нужно: Название IP_или_HOST", keyboard([[{ text: "К серверам", callback_data: "servers" }]]));
@@ -1225,6 +1370,18 @@ function keyboard(inlineKeyboard) {
 
 function tagId(tag) {
   return createHash("sha256").update(tag).digest("hex").slice(0, 16);
+}
+
+function splitSecret(text, limit) {
+  const parts = [];
+  let rest = text;
+  while (rest.length) {
+    let end = Math.min(limit, rest.length);
+    if (end < rest.length && /[\uD800-\uDBFF]/.test(rest[end - 1])) end -= 1;
+    parts.push(rest.slice(0, end));
+    rest = rest.slice(end);
+  }
+  return parts;
 }
 
 function opsvaultStatusIcon(status) {
