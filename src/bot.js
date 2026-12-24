@@ -1,5 +1,6 @@
 import { formatCheckReport, getExpiredCount } from "./monitor.js";
 import { escapeHtml } from "./telegram.js";
+import { createHash, randomBytes } from "node:crypto";
 
 const SERVICE_NAMES = {
   porkbun: "Porkbun",
@@ -20,6 +21,8 @@ export class Bot {
     this.bootstrapAdminIds = bootstrapAdminIds;
     this.offset = 0;
     this.pendingInputs = new Map();
+    this.broadcastDrafts = new Map();
+    this.broadcastsInProgress = new Set();
   }
 
   async startPolling() {
@@ -92,6 +95,7 @@ export class Bot {
     await this.recordConversation(chatId, "button", button?.text || "Нажата кнопка");
     await this.telegram.answerCallbackQuery(query.id);
     this.pendingInputs.delete(chatId);
+    if (!data.startsWith("broadcast_send:")) this.broadcastDrafts.delete(chatId);
 
     try {
       if (data === "ops_link") return this.beginOpsvaultLink(chatId, userId);
@@ -134,6 +138,14 @@ export class Bot {
         return this.showDomainAlerts(chatId, userId, data.slice("domain_alerts:".length));
       }
 
+      if (data === "broadcast") return this.adminOnly(chatId, userId, () => this.showBroadcastMenu(chatId));
+      if (data === "broadcast_all") return this.adminOnly(chatId, userId, () => this.askBroadcastText(chatId, null));
+      if (data === "broadcast_groups") return this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, 0));
+      if (/^broadcast_groups:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, Number(data.split(":")[1])));
+      if (/^broadcast_group:[a-f0-9]{16}$/.test(data)) return this.adminOnly(chatId, userId, () => this.askBroadcastGroup(chatId, data.split(":")[1]));
+      if (/^broadcast_send:[a-f0-9]{16}$/.test(data)) return this.adminOnly(chatId, userId, () => this.confirmBroadcast(chatId, data.split(":")[1]));
+      if (data === "broadcast_cancel") return this.adminOnly(chatId, userId, () => this.cancelBroadcast(chatId));
+      if (/^tag_user:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.askUserTags(chatId, data.split(":")[1]));
       if (data === "conversation_users") return this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, 0));
       if (/^conversation_users:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, Number(data.split(":")[1])));
       if (/^conversation:\d+:\d+$/.test(data)) {
@@ -146,6 +158,7 @@ export class Bot {
         return this.adminOnly(chatId, userId, () => this.approveUser(chatId, data.slice("approve:".length)));
       }
       if (data === "buyers") return this.adminOnly(chatId, userId, () => this.showBuyers(chatId));
+      if (/^buyers:\d+$/.test(data)) return this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1])));
       if (data.startsWith("buyer:")) {
         return this.adminOnly(chatId, userId, () => this.showBuyerCard(chatId, data.slice("buyer:".length)));
       }
@@ -186,7 +199,7 @@ export class Bot {
     const rows = [[{ text: "Да, связать аккаунт", callback_data: "ops_link" }],
       [{ text: "Нет, создать аккаунт", callback_data: "ops_signup" }]];
     if (user.status === "active") rows.push([{ text: "Позже", callback_data: "ops_later" }]);
-    return this.sendText(chatId, "Для поддержки бот сохраняет историю действий и ответов на 30 дней; произвольный текст и секреты скрыты. Историю видят администраторы.\n\nУ вас уже есть аккаунт OpsVault?", keyboard(rows));
+    return this.sendText(chatId, "У вас уже есть аккаунт OpsVault?", keyboard(rows));
   }
 
   async beginOpsvaultLink(chatId, userId) {
@@ -272,7 +285,7 @@ export class Bot {
     if (user?.role === "admin" && user.status === "active") {
       return this.sendText(
         chatId,
-        "Главное меню администратора.\nВыберите действие кнопками ниже.\n\nДействия и ответы бота доступны администраторам 30 дней; произвольный текст и секреты скрыты.",
+        "Главное меню администратора.\nВыберите действие кнопками ниже.",
         keyboard([
           [{ text: "Админка", callback_data: "admin" }],
           [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
@@ -290,7 +303,6 @@ export class Bot {
           "Вы зарегистрированы, но доступ еще не подтвержден администратором.",
           `Ваш Telegram ID: ${chatId}`,
           "После подтверждения я пришлю сообщение.",
-          "Действия и ответы бота доступны администраторам 30 дней; произвольный текст и секреты скрыты.",
         ].join("\n"),
         keyboard([[{ text: "Обновить статус", callback_data: "menu" }]]),
       );
@@ -298,7 +310,7 @@ export class Bot {
 
     return this.sendText(
       chatId,
-      "Главное меню баера.\n\nДействия и ответы бота доступны администраторам 30 дней; произвольный текст и секреты скрыты.",
+      "Главное меню баера.",
       keyboard([
         [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
         [{ text: "Серверы", callback_data: "servers" }],
@@ -333,7 +345,8 @@ export class Bot {
       keyboard([
         [{ text: `Заявки на доступ (${pendingCount})`, callback_data: "pending_users" }],
         [{ text: "Диалоги участников", callback_data: "conversation_users" }],
-        [{ text: "Баеры", callback_data: "buyers" }],
+        [{ text: "Рассылки и группы", callback_data: "broadcast" }],
+        [{ text: "Пользователи", callback_data: "buyers" }],
         [{ text: "Все аккаунты", callback_data: "all_accounts" }],
         [{ text: "Серверы", callback_data: "servers" }],
         [{ text: "Назад", callback_data: "menu" }],
@@ -344,6 +357,108 @@ export class Bot {
   async recordConversation(chatId, kind, text, options = {}) {
     try { await this.conversations?.append(chatId, kind, text, options); }
     catch { console.error("Не удалось записать событие диалога"); }
+  }
+
+  async showBroadcastMenu(chatId) {
+    return this.sendText(chatId, "Рассылки: сообщение получат активные участники бота. Сначала выберите аудиторию, затем введите текст и подтвердите отправку.", keyboard([
+      [{ text: "Всем активным участникам", callback_data: "broadcast_all" }],
+      [{ text: "Выбрать группу", callback_data: "broadcast_groups" }],
+      [{ text: "Пользователи и теги", callback_data: "buyers" }],
+      [{ text: "В админку", callback_data: "admin" }],
+    ]));
+  }
+
+  allTags() {
+    return [...new Set(this.storage.listUsers().flatMap((user) => Array.isArray(user.tags) ? user.tags : []))].sort((a, b) => a.localeCompare(b, "ru"));
+  }
+
+  async showBroadcastGroups(chatId, page) {
+    const tags = this.allTags();
+    const pages = Math.max(1, Math.ceil(tags.length / 8));
+    page = Math.min(page, pages - 1);
+    const rows = tags.slice(page * 8, page * 8 + 8).map((tag) => [{
+      text: `${tag} (${this.broadcastRecipients(tag).length})`, callback_data: `broadcast_group:${tagId(tag)}`,
+    }]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "←", callback_data: `broadcast_groups:${page - 1}` });
+    if (page + 1 < pages) nav.push({ text: "→", callback_data: `broadcast_groups:${page + 1}` });
+    if (nav.length) rows.push(nav);
+    rows.push([{ text: "Назад", callback_data: "broadcast" }]);
+    return this.sendText(chatId, tags.length ? `Выберите группу (${page + 1}/${pages}). Число — активные участники.` : "Групп пока нет. Назначьте участникам теги в разделе рассылок.", keyboard(rows));
+  }
+
+  async askUserTags(chatId, targetId) {
+    const user = this.storage.getUser(targetId);
+    if (!user) return this.showBuyers(chatId);
+    this.pendingInputs.set(chatId, { type: "broadcast_tags", targetId });
+    return this.sendText(chatId, `Участник: ${formatUserShort(user)}\nТекущие теги: ${(user.tags || []).join(", ") || "нет"}\n\nВведите полный список тегов через запятую (до 10, каждый до 32 символов). Отправьте - для удаления всех тегов.`, keyboard([[{ text: "Отмена", callback_data: `buyer:${targetId}` }]]));
+  }
+
+  broadcastRecipients(tag) {
+    return this.storage.listUsers().filter((user) => user.status === "active" && (!tag || (Array.isArray(user.tags) && user.tags.includes(tag))));
+  }
+
+  async askBroadcastGroup(chatId, id) {
+    const tag = this.allTags().find((item) => tagId(item) === id);
+    if (!tag) return this.sendText(chatId, "Группа больше не существует.", keyboard([[{ text: "К группам", callback_data: "broadcast_groups" }]]));
+    return this.askBroadcastText(chatId, tag);
+  }
+
+  async askBroadcastText(chatId, tag) {
+    const count = this.broadcastRecipients(tag).length;
+    if (!count) return this.sendText(chatId, "В выбранной аудитории нет активных участников.", keyboard([[{ text: "Назад", callback_data: "broadcast" }]]));
+    this.broadcastDrafts.delete(chatId);
+    this.pendingInputs.set(chatId, { type: "broadcast_text", tag });
+    return this.sendText(chatId, `Аудитория: ${tag || "все активные участники"} (${count}).\nВведите текст сообщения, до 3000 символов. Перед отправкой будет предварительный просмотр.`, keyboard([[{ text: "Отмена", callback_data: "broadcast_cancel" }]]));
+  }
+
+  async previewBroadcast(chatId, tag, text) {
+    if (!text || text.length > 3000) {
+      this.pendingInputs.set(chatId, { type: "broadcast_text", tag });
+      return this.sendText(chatId, "Введите текст длиной от 1 до 3000 символов.", keyboard([[{ text: "Отмена", callback_data: "broadcast_cancel" }]]));
+    }
+    const recipients = this.broadcastRecipients(tag).map((user) => user.telegramId).sort();
+    if (!recipients.length) return this.sendText(chatId, "В выбранной аудитории больше нет активных участников.", keyboard([[{ text: "Назад", callback_data: "broadcast" }]]));
+    const id = randomBytes(8).toString("hex");
+    this.broadcastDrafts.set(chatId, { id, tag, text, recipients });
+    return this.sendText(chatId, `Предпросмотр рассылки\nАудитория: ${tag || "все активные участники"}\nПолучателей: ${recipients.length}\n\n${text}`, keyboard([
+      [{ text: `Отправить (${recipients.length})`, callback_data: `broadcast_send:${id}` }],
+      [{ text: "Отмена", callback_data: "broadcast_cancel" }],
+    ]), true);
+  }
+
+  async cancelBroadcast(chatId) {
+    this.broadcastDrafts.delete(chatId);
+    return this.sendText(chatId, "Рассылка отменена.", keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
+  }
+
+  async confirmBroadcast(chatId, id) {
+    const draft = this.broadcastDrafts.get(chatId);
+    if (!draft || draft.id !== id) return this.sendText(chatId, "Черновик устарел или уже отправлен. Создайте рассылку заново.", keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
+    if (this.broadcastsInProgress.has(chatId)) return this.sendText(chatId, "Предыдущая рассылка ещё выполняется.");
+    const current = this.broadcastRecipients(draft.tag).map((user) => user.telegramId).sort();
+    if (JSON.stringify(current) !== JSON.stringify(draft.recipients)) {
+      this.broadcastDrafts.delete(chatId);
+      return this.sendText(chatId, "Состав аудитории изменился. Создайте рассылку заново, чтобы проверить получателей.", keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
+    }
+    this.broadcastDrafts.delete(chatId);
+    this.broadcastsInProgress.add(chatId);
+    void this.deliverBroadcast(chatId, draft).catch(() => console.error("Не удалось завершить рассылку"));
+    return this.sendText(chatId, `Рассылка началась. Получателей: ${draft.recipients.length}. После завершения пришлю результат.`);
+  }
+
+  async deliverBroadcast(chatId, draft) {
+    let delivered = 0, failed = 0, skipped = 0;
+    try {
+      for (const id of draft.recipients) {
+        const user = this.storage.getUser(id);
+        if (!user || user.status !== "active" || (draft.tag && !user.tags?.includes(draft.tag))) { skipped++; continue; }
+        try { await this.sendText(id, draft.text); delivered++; }
+        catch { failed++; }
+        await wait(50);
+      }
+      await this.sendText(chatId, `Рассылка завершена.\nДоставлено Telegram: ${delivered}\nНе удалось доставить: ${failed}\nПропущено (доступ или тег изменился): ${skipped}`, keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
+    } finally { this.broadcastsInProgress.delete(chatId); }
   }
 
   async showConversationUsers(chatId, page) {
@@ -439,32 +554,31 @@ export class Bot {
     );
   }
 
-  async showBuyers(chatId) {
-    const buyers = this.storage
-      .listUsers()
-      .filter((user) => user.role === "buyer" && user.status === "active");
-
-    if (!buyers.length) return this.sendText(chatId, "Активных баеров пока нет.", adminBackKeyboard());
-
-    return this.sendText(
-      chatId,
-      "Баеры:",
-      keyboard([
-        ...buyers.map((user) => [{ text: formatUserShort(user), callback_data: `buyer:${user.telegramId}` }]),
-        [{ text: "Назад", callback_data: "admin" }],
-      ]),
-    );
+  async showBuyers(chatId, page = 0) {
+    const users = [...this.storage.listUsers()].sort((a, b) => (a.username || a.name || a.telegramId).localeCompare(b.username || b.name || b.telegramId, "ru"));
+    const pages = Math.max(1, Math.ceil(users.length / 8));
+    page = Math.min(page, pages - 1);
+    const rows = users.slice(page * 8, page * 8 + 8).map((user) => [{
+      text: `${formatUserShort(user)}${user.status === "active" ? "" : " (неактивен)"}`, callback_data: `buyer:${user.telegramId}`,
+    }]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "←", callback_data: `buyers:${page - 1}` });
+    if (page + 1 < pages) nav.push({ text: "→", callback_data: `buyers:${page + 1}` });
+    if (nav.length) rows.push(nav);
+    rows.push([{ text: "Назад", callback_data: "admin" }]);
+    return this.sendText(chatId, `Пользователи (${page + 1}/${pages}):`, keyboard(rows));
   }
 
   async showBuyerCard(chatId, buyerId) {
     const buyer = this.storage.getUser(buyerId);
-    if (!buyer) throw new Error("Баер не найден.");
+    if (!buyer) throw new Error("Пользователь не найден.");
 
     const accounts = this.storage.listAccounts({ buyerTelegramId: buyerId });
     return this.sendText(
       chatId,
-      [`Баер: ${formatUserShort(buyer)}`, `ID: ${buyer.telegramId}`, `Аккаунтов: ${accounts.length}`].join("\n"),
+      [`Пользователь: ${formatUserShort(buyer)}`, `ID: ${buyer.telegramId}`, `Статус: ${buyer.status === "active" ? "активен" : "неактивен"}`, `Теги: ${(buyer.tags || []).join(", ") || "нет"}`, `Аккаунтов: ${accounts.length}`].join("\n"),
       keyboard([
+        [{ text: "Изменить теги", callback_data: `tag_user:${buyer.telegramId}` }],
         [{ text: "Добавить аккаунт", callback_data: `add_account:${buyer.telegramId}` }],
         ...accounts.map((account) => [{ text: accountLabel(account), callback_data: `account:${account.id}` }]),
         [{ text: "Назад", callback_data: "buyers" }],
@@ -475,7 +589,7 @@ export class Bot {
   async chooseService(chatId, buyerId) {
     return this.sendText(
       chatId,
-      "Какой сервис добавить баеру?",
+      "Какой сервис добавить пользователю?",
       keyboard([
         [{ text: "Proxyline", callback_data: `service:${buyerId}:proxyline` }],
         [{ text: "Porkbun", callback_data: `service:${buyerId}:porkbun` }],
@@ -805,6 +919,21 @@ export class Bot {
     const chatId = String(message.chat.id);
     this.pendingInputs.delete(chatId);
 
+    if (pending.type === "broadcast_tags" || pending.type === "broadcast_text") {
+      return this.adminOnly(chatId, message.from.id, async () => {
+        if (pending.type === "broadcast_text") return this.previewBroadcast(chatId, pending.tag, text);
+        const user = this.storage.getUser(pending.targetId);
+        if (!user) return this.showBuyers(chatId);
+        const tags = text === "-" ? [] : [...new Set(text.split(",").map((tag) => tag.trim().toLocaleLowerCase("ru-RU")).filter(Boolean))];
+        if ((text !== "-" && !tags.length) || tags.length > 10 || tags.some((tag) => tag.length > 32 || !/^[\p{L}\p{N}_ -]+$/u.test(tag))) {
+          this.pendingInputs.set(chatId, pending);
+          return this.sendText(chatId, "Введите до 10 тегов через запятую: буквы, цифры, пробел, дефис или подчёркивание; каждый до 32 символов. Для удаления отправьте -.", keyboard([[{ text: "Отмена", callback_data: `buyer:${pending.targetId}` }]]));
+        }
+        await this.storage.upsertUser({ telegramId: pending.targetId, tags });
+        return this.showBuyerCard(chatId, pending.targetId);
+      });
+    }
+
     if (pending.type === "add_server") {
       const [name, host] = text.split(/\s+/);
       if (!name || !host) {
@@ -1024,6 +1153,10 @@ export class Bot {
 
 function keyboard(inlineKeyboard) {
   return { inline_keyboard: inlineKeyboard };
+}
+
+function tagId(tag) {
+  return createHash("sha256").update(tag).digest("hex").slice(0, 16);
 }
 
 function mainMenuKeyboard() {
