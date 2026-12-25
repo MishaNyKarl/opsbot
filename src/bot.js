@@ -20,7 +20,6 @@ export class Bot {
     this.serverMonitor = serverMonitor;
     this.identity = identity;
     this.secretMessages = secretMessages;
-    this.secretConfirmations = new Map();
     this.bootstrapAdminIds = bootstrapAdminIds;
     this.offset = 0;
     this.pendingInputs = new Map();
@@ -116,7 +115,6 @@ export class Bot {
     this.pendingInputs.delete(chatId);
     if (this.storage.getUser(userId)?.status === "archived") return await this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
     if (!data.startsWith("broadcast_send:") && !data.startsWith("broadcast_remove:") && !data.startsWith("broadcast_preview:")) this.broadcastDrafts.delete(chatId);
-    if (!data.startsWith("secret_confirm:")) this.secretConfirmations.delete(chatId);
 
     try {
       if (data === "ops_link") return await this.beginOpsvaultLink(chatId, userId);
@@ -159,9 +157,9 @@ export class Bot {
       if (data === "monitored_accounts") return await this.showMonitoredAccounts(chatId, userId);
       if (/^secret:(service|server):\d+$/.test(data)) {
         const [, kind, id] = data.split(":");
-        return await this.askSecretConfirmation(chatId, userId, kind, Number(id));
+        return await this.revealSecret(chatId, userId, kind, Number(id));
       }
-      if (/^secret_confirm:[a-f0-9]{16}$/.test(data)) return await this.revealSecret(chatId, userId, data.split(":")[1]);
+      if (/^secret_confirm:[a-f0-9]{16}$/.test(data)) return await this.sendText(chatId, "Это подтверждение устарело. Откройте карточку и нажмите кнопку получения секретов.", mainMenuKeyboard());
       if (data === "check_my") return await this.runManualCheck(chatId, userId);
       if (data === "expired_my") return await this.runManualCheck(chatId, userId, null, { showExpired: true });
       if (data.startsWith("check_account:")) {
@@ -387,7 +385,7 @@ export class Bot {
       "",
       "В разделе «Мои аккаунты» доступны ваши сервисы OpsVault и отдельный раздел мониторинга бота.",
       "В разделе «Мои серверы» показаны серверы по вашим правам OpsVault.",
-      "Секреты выдаются после подтверждения; бот попытается удалить сообщение через минуту.",
+      "Секреты выдаются по нажатию; бот попытается удалить сообщение через минуту.",
       "Админ подтверждает пользователей, добавляет аккаунты и задает пороги уведомлений.",
       "",
       "Почти все действия доступны кнопками. Текстом нужно отправлять только API-ключи, названия и числа порогов.",
@@ -830,7 +828,6 @@ export class Bot {
     await this.storage.upsertUser({ telegramId: targetId, status: "archived", opsvaultDraft: null });
     this.pendingInputs.delete(targetId);
     this.broadcastDrafts.delete(targetId);
-    this.secretConfirmations.delete(targetId);
     return this.sendText(chatId, `${formatUserShort(user)} отправлен в архив.`, keyboard([[{ text: "Пользователи", callback_data: "buyers" }, { text: "Архив", callback_data: "archived_users" }]]));
   }
 
@@ -1154,7 +1151,7 @@ export class Bot {
     if (seconds < 1) return this.sendText(chatId, "Срок кода истёк. Запросите новый.", mainMenuKeyboard());
     let message;
     try {
-      message = await this.telegram.sendMessage(chatId, `Код 2FA: <code>${result.code}</code>\nДействует до ${seconds} сек. Бот удалит сообщение после истечения срока.`, { skipConversationLog: true, protect_content: true });
+      message = await this.telegram.sendMessage(chatId, `Код 2FA: <code>${result.code}</code>\nДействует до ${seconds} сек. Бот удалит сообщение после истечения срока.`, { skipConversationLog: true, protect_content: true, reply_markup: keyboard([[{ text: "Запросить 2FA ещё раз", callback_data: `totp_service:${id}` }]]) });
     } catch { return this.sendText(chatId, "Не удалось отправить код 2FA.", mainMenuKeyboard()); }
     try { await this.secretMessages.add(chatId, message?.message_id, Math.max(requestedAt + result.remaining * 1000 - Date.now(), 1)); }
     catch {
@@ -1163,44 +1160,29 @@ export class Bot {
     }
   }
 
-  async askSecretConfirmation(chatId, userId, kind, id) {
-    const resources = await this.personalResources(userId);
-    const service = kind === "service" ? resources.services.find((item) => item.id === id) : null;
-    const server = kind === "server" ? resources.servers.find((item) => Array.isArray(item.accounts) && item.accounts.some((account) => account.id === id)) : null;
-    if (!service && !server) return this.sendText(chatId, "Аккаунт не найден или доступ отозван.", mainMenuKeyboard());
-    if (!this.secretMessages) return this.sendText(chatId, "Безопасная выдача временно недоступна.", mainMenuKeyboard());
-    const nonce = randomBytes(8).toString("hex");
-    this.secretConfirmations.set(chatId, { nonce, userId: String(userId), kind, id, expiresAt: Date.now() + 120000 });
-    const label = service ? `Аккаунт: ${service.name}` : `Сервер: ${server.name}, доступ #${id}`;
-    return this.sendText(chatId, `${label}\n\nОтправить секреты в этот личный чат? Бот попытается удалить сообщение через минуту. Чат с ботом хранится в Telegram; получатель может скопировать данные.`, keyboard([
-      [{ text: "Да, получить", callback_data: `secret_confirm:${nonce}` }],
-      [{ text: "Отмена", callback_data: kind === "service" ? `my_service:${id}` : "servers" }],
-    ]));
-  }
-
-  async revealSecret(chatId, userId, nonce) {
-    const pending = this.secretConfirmations.get(chatId);
-    this.secretConfirmations.delete(chatId);
-    if (!pending || pending.nonce !== nonce || pending.userId !== String(userId) || pending.expiresAt < Date.now()) return this.sendText(chatId, "Подтверждение устарело. Откройте аккаунт и запросите секреты заново.", mainMenuKeyboard());
+  async revealSecret(chatId, userId, kind, id) {
     const user = this.storage.getUser(userId);
     if (!user || user.status !== "active" || !this.secretMessages) return this.sendText(chatId, "Безопасная выдача временно недоступна.", mainMenuKeyboard());
     let result;
-    try { result = await this.identity.secret(user, pending.kind, pending.id); }
+    try { result = await this.identity.secret(user, kind, id); }
     catch { return this.sendText(chatId, "Не удалось получить секреты. Проверьте доступ к аккаунту в OpsVault и повторите попытку.", mainMenuKeyboard()); }
     const credentials = result?.credentials;
     if (!credentials || typeof credentials.login !== "string" || typeof credentials.password !== "string" || (credentials.ssh_key !== undefined && typeof credentials.ssh_key !== "string")) throw new Error("Секреты временно недоступны.");
     let current;
     try { current = await this.personalResources(userId); }
     catch { return this.sendText(chatId, "Не удалось повторно проверить доступ. Секреты не отправлены.", mainMenuKeyboard()); }
-    const stillAllowed = pending.kind === "service" ? current.services.some((item) => item.id === pending.id) : current.servers.some((server) => Array.isArray(server.accounts) && server.accounts.some((account) => account.id === pending.id));
+    const stillAllowed = kind === "service" ? current.services.some((item) => item.id === id) : current.servers.some((server) => Array.isArray(server.accounts) && server.accounts.some((account) => account.id === id));
     if (!stillAllowed) return this.sendText(chatId, "Доступ к аккаунту отозван. Секреты не отправлены.", mainMenuKeyboard());
+    const hasTotp = kind === "service" && current.services.some((item) => item.id === id && item.has_totp);
     const text = [`Логин: ${credentials.login || "не указан"}`, `Пароль: ${credentials.password || "не указан"}`, credentials.ssh_key ? `SSH-ключ:\n${credentials.ssh_key}` : null].filter(Boolean).join("\n");
     if (text.length > 16000) return this.sendText(chatId, "Секрет слишком длинный для отправки. Откройте аккаунт в OpsVault.", mainMenuKeyboard());
     const parts = splitSecret(text, 2500);
     for (let index = 0; index < parts.length; index += 1) {
       const body = `${parts.length > 1 ? `Часть ${index + 1}/${parts.length}\n` : ""}${parts[index]}\n\nСообщение будет удалено примерно через минуту.`;
       let message;
-      try { message = await this.telegram.sendMessage(chatId, escapeHtml(body), { skipConversationLog: true, protect_content: true }); }
+      const options = { skipConversationLog: true, protect_content: true };
+      if (hasTotp && index === parts.length - 1) options.reply_markup = keyboard([[{ text: "Запросить 2FA ещё раз", callback_data: `totp_service:${id}` }]]);
+      try { message = await this.telegram.sendMessage(chatId, escapeHtml(body), options); }
       catch { return this.sendText(chatId, "Не удалось отправить все части секретов. Уже отправленные части будут удалены; проверьте чат.", mainMenuKeyboard()); }
       try { await this.secretMessages.add(chatId, message?.message_id); }
       catch {
@@ -1208,6 +1190,7 @@ export class Bot {
         return this.sendText(chatId, "Не удалось запланировать удаление секретов. Проверьте и удалите сообщение вручную, если оно осталось в чате.", mainMenuKeyboard());
       }
     }
+    if (hasTotp) await this.requestServiceTotp(chatId, userId, id);
   }
 
   async showMonitoredAccounts(chatId, userId) {

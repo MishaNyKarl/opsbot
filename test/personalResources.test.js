@@ -8,6 +8,7 @@ import { ServerMonitor } from "../src/serverMonitor.js";
 import { SecretMessages } from "../src/secretMessages.js";
 import { TelegramClient } from "../src/telegram.js";
 import { Storage } from "../src/storage.js";
+import { OpsvaultIdentity } from "../src/opsvaultIdentity.js";
 
 function fixture() {
   const users = [{ telegramId: "1", name: "Employee", username: "employee", role: "buyer", status: "active" }, { telegramId: "2", name: "Admin", username: "admin", role: "admin", status: "active" }];
@@ -51,18 +52,15 @@ test("personal lists and old server buttons require live OpsVault permissions, e
   assert.match(f.sent.at(-1).text, /доступ отозван/);
 });
 
-test("secret needs one-time confirmation and is sent protected without conversation logging", async () => {
+test("secret is sent directly, protected and without conversation logging", async () => {
   const f = fixture();
   await f.callback("1", "secret:service:5");
-  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
-  await f.callback("1", confirm);
   const message = f.sent.find((item) => item.text.includes("private-value"));
   assert.equal(message.id, "1");
   assert.equal(message.extra.protect_content, true);
   assert.equal(message.extra.skipConversationLog, true);
   assert.equal(f.queued.length, 1);
-  await f.callback("1", confirm);
-  assert.equal(f.sent.filter((item) => item.text.includes("private-value")).length, 1);
+  assert.equal(f.sent.some((item) => item.text.includes("Да, получить")), false);
 });
 
 test("Telegram client does not write secret messages to the conversation log", async () => {
@@ -79,20 +77,16 @@ test("long SSH keys are split into protected messages and all parts are schedule
   const f = fixture();
   f.identity.secret = async () => ({ credentials: { login: "root", password: "", ssh_key: "x".repeat(5500) } });
   await f.callback("1", "secret:server:9");
-  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
-  await f.callback("1", confirm);
   const parts = f.sent.filter((item) => item.extra?.protect_content);
   assert.equal(parts.length, 3);
   assert.equal(f.queued.length, 3);
   assert.ok(parts.every((part) => part.extra.skipConversationLog && part.text.length < 3000));
 });
 
-test("secret permission revoked after preview is rechecked before delivery", async () => {
+test("revoked secret permission is checked before delivery", async () => {
   const f = fixture();
-  await f.callback("1", "secret:server:9");
-  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
   f.allowed.delete("1");
-  await f.callback("1", confirm);
+  await f.callback("1", "secret:server:9");
   assert.match(f.sent.at(-1).text, /Проверьте доступ/);
   assert.equal(f.sent.some((item) => item.text.includes("private-value")), false);
 });
@@ -104,8 +98,6 @@ test("permission revoked during the secret request prevents Telegram delivery", 
     return { credentials: { login: "login", password: "private-value" } };
   };
   await f.callback("1", "secret:service:5");
-  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
-  await f.callback("1", confirm);
   assert.match(f.sent.at(-1).text, /Доступ к аккаунту отозван/);
   assert.equal(f.sent.some((item) => item.text.includes("private-value")), false);
 });
@@ -116,8 +108,6 @@ test("if cleanup cannot be scheduled, bot tries to delete the secret immediately
   f.bot.secretMessages.add = async () => { throw new Error("disk unavailable"); };
   f.telegram.deleteMessage = async (...args) => { deleted.push(args); };
   await f.callback("1", "secret:service:5");
-  const confirm = f.sent.at(-1).extra.reply_markup.inline_keyboard[0][0].callback_data;
-  await f.callback("1", confirm);
   assert.equal(deleted.length, 1);
   assert.match(f.sent.at(-1).text, /удалите сообщение вручную/);
 });
@@ -236,4 +226,59 @@ test("2FA is not sent when access is revoked during the request", async () => {
   await f.callback("1", "totp_service:5");
   assert.equal(f.sent.some((item) => item.text.includes("123456")), false);
   assert.match(f.sent.at(-1).text, /отозван/);
+});
+
+test("real OpsVault client keeps its secret method callable and authenticates requests", async () => {
+  const client = new OpsvaultIdentity({ baseUrl: "https://example.test", secret: "integration-token" });
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url: String(url), authorization: options.headers.Authorization, payload: JSON.parse(options.body) });
+    return { ok: true, async json() { return { credentials: { login: "name", password: "value" } }; } };
+  };
+  try {
+    assert.equal(client.configured, true);
+    assert.deepEqual(await client.secret({ telegramId: "123", username: "buyer" }, "service", 5), { credentials: { login: "name", password: "value" } });
+    assert.deepEqual(calls, [{ url: "https://example.test/api/v1/opsbot/secret/", authorization: "Bearer integration-token", payload: { telegram_id: 123, telegram_username: "buyer", kind: "service", target_id: 5 } }]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("requesting service credentials also returns 2FA and a button to request it again", async () => {
+  const f = fixture();
+  const resources = f.identity.resources;
+  f.identity.resources = async (user) => {
+    const result = await resources(user);
+    for (const service of result.services) service.has_totp = true;
+    return result;
+  };
+  let requests = 0;
+  f.identity.totp = async () => { requests++; return { code: "123456", remaining: 30 }; };
+  await f.callback("1", "secret:service:5");
+  const credentials = f.sent.find((item) => item.text.includes("private-value"));
+  assert.equal(credentials.extra.reply_markup.inline_keyboard[0][0].callback_data, "totp_service:5");
+  const code = f.sent.find((item) => item.text.includes("123456"));
+  assert.equal(code.extra.protect_content, true);
+  assert.equal(code.extra.skipConversationLog, true);
+  assert.equal(f.queued.length, 2);
+  const repeat = code.extra.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal(repeat, "totp_service:5");
+  await f.callback("1", repeat);
+  assert.equal(requests, 2);
+  assert.equal(f.sent.filter((item) => item.text.includes("123456")).length, 2);
+});
+
+test("credentials without configured 2FA do not trigger a code request", async () => {
+  const f = fixture();
+  let requests = 0;
+  f.identity.totp = async () => { requests++; return { code: "123456", remaining: 30 }; };
+  await f.callback("1", "secret:service:5");
+  assert.equal(requests, 0);
+  assert.ok(f.sent.some((item) => item.text.includes("private-value")));
+});
+
+test("old confirmation buttons do not issue secrets after the update", async () => {
+  const f = fixture();
+  await f.callback("1", "secret_confirm:0123456789abcdef");
+  assert.match(f.sent.at(-1).text, /подтверждение устарело/);
+  assert.equal(f.sent.some((item) => item.text.includes("private-value")), false);
 });

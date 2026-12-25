@@ -1,16 +1,16 @@
 export class OpsvaultIdentity {
   constructor({ baseUrl, secret }) {
     this.baseUrl = baseUrl;
-    this.secret = secret;
+    this.integrationSecret = secret;
   }
-  get configured() { return Boolean(this.secret); }
+  get configured() { return Boolean(this.integrationSecret); }
   async call(path, payload) {
     if (!this.configured) throw new Error("Связь с OpsVault временно не настроена.");
     const base = new URL(this.baseUrl);
     if (base.protocol !== "https:") throw new Error("Для связи с OpsVault нужен HTTPS.");
     const response = await fetch(new URL(`/api/v1/opsbot/${path}/`, base), {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(15000),
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.secret}` },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.integrationSecret}` },
       body: JSON.stringify(payload),
     });
     const data = await response.json().catch(() => ({}));
