@@ -35,6 +35,8 @@ export class BroadcastStore {
     const item = { id: draft.id, authorId: String(authorId), tag: draft.tag, content: draft.content,
       recipients: [], createdAt: new Date().toISOString() };
     if (item.content.fileId) item.content = await this.saveFile(item.content);
+    item.attachments = [];
+    for (const attachment of draft.attachments || []) item.attachments.push(await this.saveFile(attachment));
     this.data.broadcasts.push(item);
     await this.save();
     return item;

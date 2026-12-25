@@ -18,7 +18,7 @@ function fixture() {
   };
   const telegram = {
     async answerCallbackQuery() {},
-    async sendContent(id, content, extra) { return this.sendMessage(id, content.text, extra); },
+    async sendContent(id, content, extra) { const result = await this.sendMessage(id, content.text, extra); sent.at(-1).content = content; return result; },
     async sendMessage(id, text, extra) {
       sent.push({ id: String(id), text, extra });
       if (String(id) === "3" && text === "Объявление") throw new Error("blocked");
@@ -137,4 +137,63 @@ test("failed answer delivery is recorded and reported to sender", async () => {
   assert.equal(broadcasts.replies[0].content.type, "voice");
   assert.equal(broadcasts.replies[0].delivery, "failed");
   assert.match(sent.at(-1).text, /сохранён, но отправить автору не удалось/);
+});
+
+test("draft accepts three files and three photos, supports removal and delivers the final version", async () => {
+  const { bot, sent, callback, broadcasts } = fixture();
+  await bot.previewBroadcast("1", "команда", "Балансы");
+  const firstId = bot.broadcastDrafts.get("1").id;
+  const message = (part) => ({ chat: { id: 1, type: "private" }, from: { id: 1 }, ...part });
+  for (let i = 0; i < 4; i++) await bot.handleMessage(message({ document: { file_id: `doc${i}`, file_name: `doc${i}.pdf`, file_size: 10 } }));
+  assert.match(sent.at(-1).text, /не более трёх файлов/);
+  for (let i = 0; i < 4; i++) await bot.handleMessage(message({ photo: [{ file_id: `photo${i}`, file_size: 10 }] }));
+  assert.match(sent.at(-1).text, /не более трёх изображений/);
+  const draft = bot.broadcastDrafts.get("1");
+  assert.equal(draft.attachments.length, 6);
+  await callback("1", `broadcast_send:${firstId}`);
+  assert.match(sent.at(-1).text, /устарел/);
+  assert.equal(bot.pendingInputs.get("1").type, "broadcast_attachments");
+  await callback("1", `broadcast_remove:${draft.id}:1`);
+  assert.equal(draft.attachments.length, 5);
+  assert.ok(!draft.attachments.some((item) => item.fileId === "doc1"));
+  assert.match(sent.at(-1).text, /doc0.pdf/);
+  let done;
+  const deliver = bot.deliverBroadcast.bind(bot);
+  bot.deliverBroadcast = (...args) => { done = deliver(...args); return done; };
+  await callback("1", `broadcast_send:${draft.id}`);
+  await done;
+  assert.equal(broadcasts.records[0].attachments.length, 5);
+  const delivered = sent.filter((item) => item.id === "2" && item.content);
+  assert.deepEqual(delivered.map((item) => item.content.fileId).filter(Boolean), ["doc0", "doc2", "photo0", "photo1", "photo2"]);
+  assert.ok(delivered.every((item) => item.extra.reply_markup.inline_keyboard[0][0].text === "Ответить"));
+});
+
+test("a first photo counts toward the limit and can be removed", async () => {
+  const { bot, sent, callback } = fixture();
+  await bot.previewBroadcast("1", "команда", { type: "photo", fileId: "initial", text: "Подпись", size: 1 });
+  const draft = bot.broadcastDrafts.get("1");
+  assert.equal(draft.content.text, "Подпись");
+  assert.equal(draft.attachments[0].fileId, "initial");
+  await callback("1", `broadcast_remove:${draft.id}:0`);
+  assert.equal(draft.attachments.length, 0);
+  assert.match(sent.at(-1).text, /Вложения: нет/);
+});
+
+test("partial attachment delivery is reported and the recipient can still reply", async () => {
+  const { bot, sent, callback, broadcasts } = fixture();
+  await bot.previewBroadcast("1", "команда", "Сообщение");
+  await bot.handleMessage({ chat: { id: 1, type: "private" }, from: { id: 1 }, document: { file_id: "missing", file_name: "file.txt", file_size: 1 } });
+  const draft = bot.broadcastDrafts.get("1");
+  const send = bot.telegram.sendContent.bind(bot.telegram);
+  bot.telegram.sendContent = async (id, content, extra) => {
+    if (String(id) === "2" && content.fileId === "missing") throw new Error("offline");
+    return send(id, content, extra);
+  };
+  let done;
+  const deliver = bot.deliverBroadcast.bind(bot);
+  bot.deliverBroadcast = (...args) => { done = deliver(...args); return done; };
+  await callback("1", `broadcast_send:${draft.id}`);
+  await done;
+  assert.ok(sent.some((item) => /Не все вложения доставлены: 1/.test(item.text)));
+  assert.ok(broadcasts.get(draft.id).recipients.includes("2"));
 });
