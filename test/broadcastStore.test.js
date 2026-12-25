@@ -25,3 +25,19 @@ test("broadcasts and attachments survive restart with private permissions", asyn
   assert.equal((await fs.stat(reopened.filePath)).mode & 0o777, 0o600);
   assert.equal((await fs.stat(reopened.directory)).mode & 0o777, 0o700);
 });
+
+test("expired forwarded drafts are removed on restart while active drafts survive", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opsbot-forward-expiry-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new BroadcastStore(dir, {});
+  await store.load();
+  await store.saveForwardDraft("1", { stage: "title", content: { type: "text", text: "private draft" } });
+  await store.saveForwardDraft("2", { stage: "audience", title: "News", content: { type: "text", text: "active" } });
+  store.data.forwardDrafts["1"].expiresAt = Date.now() - 1;
+  await store.save();
+  const restored = new BroadcastStore(dir, {});
+  await restored.load();
+  assert.equal(restored.getForwardDraft("1"), null);
+  assert.equal(restored.getForwardDraft("2").title, "News");
+  assert.doesNotMatch(await fs.readFile(restored.filePath, "utf8"), /private draft/);
+});

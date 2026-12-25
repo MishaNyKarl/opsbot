@@ -38,6 +38,9 @@ function fixture() {
 test("personal lists and old server buttons require live OpsVault permissions, even for bot admins", async () => {
   const f = fixture();
   await f.callback("1", "my_accounts");
+  const group = f.sent.at(-1).extra.reply_markup.inline_keyboard.flat().find((button) => button.callback_data?.startsWith("my_group:"));
+  assert.ok(group);
+  await f.callback("1", group.callback_data);
   assert.ok(f.sent.at(-1).extra.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "my_service:5"));
   await f.callback("1", "servers");
   assert.ok(f.sent.at(-1).extra.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "my_server:7"));
@@ -255,12 +258,12 @@ test("requesting service credentials also returns 2FA and a button to request it
   f.identity.totp = async () => { requests++; return { code: "123456", remaining: 30 }; };
   await f.callback("1", "secret:service:5");
   const credentials = f.sent.find((item) => item.text.includes("private-value"));
-  assert.equal(credentials.extra.reply_markup.inline_keyboard[0][0].callback_data, "totp_service:5");
+  assert.ok(credentials.extra.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "totp_service:5"));
   const code = f.sent.find((item) => item.text.includes("123456"));
   assert.equal(code.extra.protect_content, true);
   assert.equal(code.extra.skipConversationLog, true);
   assert.equal(f.queued.length, 2);
-  const repeat = code.extra.reply_markup.inline_keyboard[0][0].callback_data;
+  const repeat = code.extra.reply_markup.inline_keyboard.flat().find((button) => button.callback_data)?.callback_data;
   assert.equal(repeat, "totp_service:5");
   await f.callback("1", repeat);
   assert.equal(requests, 2);
@@ -281,4 +284,66 @@ test("old confirmation buttons do not issue secrets after the update", async () 
   await f.callback("1", "secret_confirm:0123456789abcdef");
   assert.match(f.sent.at(-1).text, /подтверждение устарело/);
   assert.equal(f.sent.some((item) => item.text.includes("private-value")), false);
+});
+
+test("account groups combine linked services and similar names, and recheck access", async () => {
+  const f = fixture();
+  f.identity.resources = async (user) => f.allowed.has(user.telegramId) ? { services: [
+    { id: 1, name: "Chat GPT 1", type: "AI", group_name: "" },
+    { id: 2, name: "Chat GPT 2", type: "AI", group_name: "" },
+    { id: 3, name: "CAPI Workspace · admin", type: "Другое", group_name: "CAPI Workspace" },
+    { id: 4, name: "CAPI Workspace · member", type: "Другое", group_name: "CAPI Workspace" },
+    { id: 5, name: "Creative Studio · user", type: "Другое", group_name: "Creative Studio" },
+  ], servers: [] } : { services: [], servers: [] };
+  await f.callback("1", "my_accounts");
+  const buttons = f.sent.at(-1).extra.reply_markup.inline_keyboard.flat();
+  const chat = buttons.find((button) => button.text === "Chat GPT (2)");
+  const capi = buttons.find((button) => button.text === "CAPI Workspace (2)");
+  assert.ok(chat && capi);
+  assert.ok(buttons.some((button) => button.text === "Creative Studio (1)"));
+  await f.callback("1", capi.callback_data);
+  const accountButtons = f.sent.at(-1).extra.reply_markup.inline_keyboard.flat();
+  assert.ok(accountButtons.some((button) => button.callback_data === "my_service:3"));
+  assert.ok(accountButtons.some((button) => button.callback_data === "my_service:4"));
+  assert.ok(!accountButtons.some((button) => button.callback_data === "my_service:1"));
+  f.allowed.delete("1");
+  await f.callback("1", capi.callback_data);
+  assert.match(f.sent.at(-1).text, /Группа недоступна/);
+});
+
+test("credentials are copyable, escaped and kept for three minutes; 2FA has a copy button", async () => {
+  const f = fixture();
+  const resources = f.identity.resources;
+  f.identity.resources = async (user) => {
+    const result = await resources(user);
+    for (const service of result.services) service.has_totp = true;
+    return result;
+  };
+  f.identity.secret = async () => ({ credentials: { login: "buyer@example.test", password: "a<&>b" } });
+  f.identity.totp = async () => ({ code: "123456", remaining: 30 });
+  await f.callback("1", "secret:service:5");
+  const message = f.sent.find((item) => item.text.includes("Пароль:"));
+  assert.match(message.text, /Логин: <code>buyer@example.test<\/code>/);
+  assert.match(message.text, /Пароль: <code>a&lt;&amp;&gt;b<\/code>/);
+  assert.match(message.text, /через три минуты/);
+  const buttons = message.extra.reply_markup.inline_keyboard.flat();
+  assert.equal(buttons.find((button) => button.text === "Скопировать логин").copy_text.text, "buyer@example.test");
+  assert.equal(buttons.find((button) => button.text === "Скопировать пароль").copy_text.text, "a<&>b");
+  const code = f.sent.find((item) => item.text.includes("123456"));
+  assert.equal(code.extra.reply_markup.inline_keyboard.flat().find((button) => button.text === "Скопировать 2FA").copy_text.text, "123456");
+  assert.equal(code.extra.protect_content, true);
+  assert.ok(f.queued[1][2] <= 30000);
+});
+
+test("secret deletion defaults to three minutes while explicit 2FA expiry stays shorter", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "opsbot-delete-time-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const q = new SecretMessages(path.join(dir, "deletions.json"), {});
+  await q.load();
+  const before = Date.now();
+  await q.add("1", 33);
+  await q.add("1", 34, 5000);
+  assert.ok(q.entries[0].deleteAfter - before >= 180000);
+  assert.ok(q.entries[0].deleteAfter - before < 181000);
+  assert.ok(q.entries[1].deleteAfter - before < 6000);
 });

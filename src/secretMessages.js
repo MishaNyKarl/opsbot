@@ -32,9 +32,9 @@ export class SecretMessages {
     return this.queue;
   }
 
-  async add(chatId, messageId, delayMs = 60000) {
+  async add(chatId, messageId, delayMs = 180000) {
     if (!/^\d+$/.test(String(chatId)) || !Number.isSafeInteger(messageId) || messageId <= 0) throw new Error("Invalid Telegram message identifier");
-    if (!Number.isFinite(delayMs) || delayMs < 1 || delayMs > 60000) throw new Error("Invalid deletion delay");
+    if (!Number.isFinite(delayMs) || delayMs < 1 || delayMs > 180000) throw new Error("Invalid deletion delay");
     this.entries.push({ chatId: String(chatId), messageId, deleteAfter: Date.now() + delayMs, createdAt: Date.now(), warned: false });
     await this.save();
   }

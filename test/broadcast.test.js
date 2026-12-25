@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { Bot } from "../src/bot.js";
+import { BroadcastStore } from "../src/broadcastStore.js";
 
 function fixture() {
   const users = [
@@ -25,8 +29,11 @@ function fixture() {
     },
   };
   const broadcasts = {
-    records: [], replies: [],
+    records: [], replies: [], forwardDrafts: {},
     get(id) { return this.records.find((item) => item.id === id); },
+    getForwardDraft(chatId) { return this.forwardDrafts[String(chatId)] || null; },
+    async saveForwardDraft(chatId, draft) { this.forwardDrafts[String(chatId)] = { ...draft }; },
+    async removeForwardDraft(chatId) { delete this.forwardDrafts[String(chatId)]; },
     async create(draft, authorId) { this.records.push({ ...draft, authorId, recipients: [] }); },
     async addRecipient(id, recipient) { this.get(id).recipients.push(recipient); },
     async removeRecipient(id, recipient) { const item = this.get(id); item.recipients = item.recipients.filter((value) => value !== recipient); },
@@ -239,4 +246,27 @@ test("long text is delivered separately without truncation and the preview expla
   await done;
   const recipient = sent.filter((item) => item.id === "2" && item.content);
   assert.deepEqual(recipient.map((item) => item.content.text), [text, "подпись"]);
+});
+
+test("forwarded photo title and audience survive bot restart", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opsbot-forward-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const { bot, sent, callback } = fixture();
+  const openStore = async () => { const store = new BroadcastStore(dir, {}); await store.load(); return store; };
+  bot.broadcasts = await openStore();
+  await bot.handleMessage({ chat: { id: 1, type: "private" }, from: { id: 1 }, forward_origin: { type: "channel" }, photo: [{ file_id: "photo-123", file_size: 10 }], caption: "Оригинал" });
+  await callback("1", "forward_broadcast");
+  assert.equal(bot.broadcasts.getForwardDraft("1").stage, "title");
+  bot.pendingInputs.clear();
+  bot.broadcasts = await openStore();
+  await bot.handleMessage({ chat: { id: 1, type: "private" }, from: { id: 1 }, text: "Тест рассылки" });
+  assert.match(sent.at(-1).text, /Выберите аудиторию/);
+  assert.equal(bot.broadcasts.getForwardDraft("1").title, "Тест рассылки");
+  bot.pendingInputs.clear();
+  bot.broadcasts = await openStore();
+  await callback("1", "broadcast_all");
+  const draft = bot.broadcastDrafts.get("1");
+  assert.equal(draft.content.text, "Тест рассылки\n\nОригинал");
+  assert.equal(draft.attachments[0].fileId, "photo-123");
+  assert.equal(bot.broadcasts.getForwardDraft("1"), null);
 });

@@ -30,6 +30,7 @@ setInterval(() => conversations.prune().catch(() => console.error("Не удал
 const telegram = new TelegramClient(config.telegramToken, { conversations, storage });
 const broadcasts = new BroadcastStore(path.dirname(config.dataFile), telegram);
 await broadcasts.load();
+setInterval(() => broadcasts.pruneForwardDrafts().catch(() => console.error("Не удалось очистить черновики рассылок")), 60 * 60 * 1000);
 const identity = new OpsvaultIdentity({ baseUrl: config.opsvaultBaseUrl, secret: config.opsbotIntegrationSecret });
 let secretMessages = new SecretMessages(path.join(path.dirname(config.dataFile), "secret-message-deletions.json"), telegram);
 try {

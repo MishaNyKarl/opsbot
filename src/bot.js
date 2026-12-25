@@ -24,7 +24,6 @@ export class Bot {
     this.offset = 0;
     this.pendingInputs = new Map();
     this.broadcastDrafts = new Map();
-    this.forwardedBroadcasts = new Map();
     this.broadcastsInProgress = new Set();
   }
 
@@ -51,7 +50,9 @@ export class Bot {
     await this.ensureUser(message);
 
     const text = (message.text || "").trim();
-    const pending = this.pendingInputs.get(chatId);
+    let pending = this.pendingInputs.get(chatId);
+    const savedForward = this.broadcasts?.getForwardDraft?.(chatId);
+    if (!pending && savedForward?.stage === "title") pending = { type: "forward_title" };
     await this.recordConversation(chatId, "incoming", text, { pending: pending?.type });
 
     try {
@@ -65,6 +66,7 @@ export class Bot {
       if ((message.forward_origin || message.forward_date || message.forward_from || message.forward_from_chat) && this.storage.getUser(chatId)?.role === "admin" && this.storage.getUser(chatId)?.status === "active") {
         return await this.offerForwardedBroadcast(chatId, message);
       }
+      if (!pending && savedForward?.stage === "audience" && !text.startsWith("/")) return await this.adminOnly(chatId, message.from.id, () => this.showForwardAudience(chatId, savedForward.title));
       if (pending?.type === "broadcast_text" && !text.startsWith("/")) {
         return await this.adminOnly(chatId, message.from.id, () => this.previewBroadcast(chatId, pending.tag, messageContent(message)));
       }
@@ -90,6 +92,10 @@ export class Bot {
       }
 
       if (text === "/start" || text === "/menu" || text === "/help") {
+        if (savedForward) {
+          await this.broadcasts.removeForwardDraft(chatId);
+          if (pending?.type === "forward_title") this.pendingInputs.delete(chatId);
+        }
         return await this.showMainMenu(chatId, message.from.id);
       }
       if (text === "/id") {
@@ -152,6 +158,10 @@ export class Bot {
       }
       if (data === "my_accounts") return await this.showBuyerAccounts(chatId, userId);
       if (/^my_accounts:\d+$/.test(data)) return await this.showBuyerAccounts(chatId, userId, Number(data.split(":")[1]));
+      if (/^my_group:[a-f0-9]{16}:\d+$/.test(data)) {
+        const [, groupId, page] = data.split(":");
+        return await this.showAccountGroup(chatId, userId, groupId, Number(page));
+      }
       if (/^my_service:\d+$/.test(data)) return await this.showPersonalService(chatId, userId, Number(data.split(":")[1]));
       if (/^totp_service:\d+$/.test(data)) return await this.requestServiceTotp(chatId, userId, Number(data.split(":")[1]));
       if (data === "monitored_accounts") return await this.showMonitoredAccounts(chatId, userId);
@@ -175,8 +185,12 @@ export class Bot {
       if (/^broadcast_reply:[a-f0-9]{16}$/.test(data)) return await this.askBroadcastReply(chatId, data.split(":")[1]);
       if (data === "broadcast_reply_done") return await this.sendText(chatId, "Ответ завершён.", mainMenuKeyboard());
       if (data === "forward_broadcast") return await this.adminOnly(chatId, userId, () => this.askForwardTitle(chatId));
-      if (data === "forward_cancel") { this.forwardedBroadcasts.delete(chatId); return await this.sendText(chatId, "Пересланное сообщение отменено.", mainMenuKeyboard()); }
-      if (data === "broadcast") { this.forwardedBroadcasts.delete(chatId); return await this.adminOnly(chatId, userId, () => this.showBroadcastMenu(chatId)); }
+      if (data === "forward_audience") return await this.adminOnly(chatId, userId, async () => {
+        const draft = this.broadcasts?.getForwardDraft?.(chatId);
+        return draft?.stage === "audience" ? this.showForwardAudience(chatId, draft.title) : this.sendText(chatId, "Черновик рассылки устарел. Перешлите сообщение снова.");
+      });
+      if (data === "forward_cancel") { await this.broadcasts?.removeForwardDraft?.(chatId); return await this.sendText(chatId, "Пересланное сообщение отменено.", mainMenuKeyboard()); }
+      if (data === "broadcast") { await this.broadcasts?.removeForwardDraft?.(chatId); return await this.adminOnly(chatId, userId, () => this.showBroadcastMenu(chatId)); }
       if (data === "broadcast_all") return await this.adminOnly(chatId, userId, () => this.askBroadcastText(chatId, null));
       if (data === "broadcast_groups") return await this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, 0));
       if (/^broadcast_groups:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, Number(data.split(":")[1])));
@@ -385,7 +399,7 @@ export class Bot {
       "",
       "В разделе «Мои аккаунты» доступны ваши сервисы OpsVault и отдельный раздел мониторинга бота.",
       "В разделе «Мои серверы» показаны серверы по вашим правам OpsVault.",
-      "Секреты выдаются по нажатию; бот попытается удалить сообщение через минуту.",
+      "Секреты выдаются по нажатию; бот попытается удалить сообщение через три минуты.",
       "Админ подтверждает пользователей, добавляет аккаунты и задает пороги уведомлений.",
       "",
       "Почти все действия доступны кнопками. Текстом нужно отправлять только API-ключи, названия и числа порогов.",
@@ -444,7 +458,8 @@ export class Bot {
     if (page > 0) nav.push({ text: "←", callback_data: `broadcast_groups:${page - 1}` });
     if (page + 1 < pages) nav.push({ text: "→", callback_data: `broadcast_groups:${page + 1}` });
     if (nav.length) rows.push(nav);
-    rows.push([{ text: "Назад", callback_data: "broadcast" }]);
+    const forwarded = this.broadcasts?.getForwardDraft?.(chatId);
+    rows.push([{ text: "Назад", callback_data: forwarded?.stage === "audience" ? "forward_audience" : "broadcast" }]);
     return this.sendText(chatId, tags.length ? `Выберите группу (${page + 1}/${pages}). Число — активные участники.` : "Групп пока нет. Назначьте участникам теги в разделе рассылок.", keyboard(rows));
   }
 
@@ -468,8 +483,9 @@ export class Bot {
   async offerForwardedBroadcast(chatId, message) {
     const content = messageContent(message);
     if (!content || (content.size || 0) > 20 * 1024 * 1024 || (content.text || "").length > 2900) return this.sendText(chatId, "Для рассылки перешлите текст до 2900 символов, файл, фото или голосовое до 20 МБ.");
+    if (!this.broadcasts?.saveForwardDraft) return this.sendText(chatId, "Хранилище рассылок недоступно. Попробуйте позже.");
     this.pendingInputs.delete(chatId);
-    this.forwardedBroadcasts.set(chatId, { content });
+    await this.broadcasts.saveForwardDraft(chatId, { content, stage: "offered" });
     return this.sendText(chatId, "Создать рассылку из пересланного сообщения?", keyboard([
       [{ text: "Создать рассылку", callback_data: "forward_broadcast" }],
       [{ text: "Отмена", callback_data: "forward_cancel" }],
@@ -477,17 +493,23 @@ export class Bot {
   }
 
   async askForwardTitle(chatId) {
-    if (!this.forwardedBroadcasts.has(chatId)) return this.sendText(chatId, "Пересланное сообщение не найдено. Перешлите его снова.");
+    const draft = this.broadcasts?.getForwardDraft?.(chatId);
+    if (!draft) return this.sendText(chatId, "Пересланное сообщение не найдено. Перешлите его снова.");
+    await this.broadcasts.saveForwardDraft(chatId, { ...draft, stage: "title" });
     this.pendingInputs.set(chatId, { type: "forward_title" });
     return this.sendText(chatId, "Введите заголовок или источник рассылки, например Lemonad (до 100 символов).", keyboard([[{ text: "Отмена", callback_data: "forward_cancel" }]]));
   }
 
   async setForwardTitle(chatId, title) {
-    const draft = this.forwardedBroadcasts.get(chatId);
+    const draft = this.broadcasts?.getForwardDraft?.(chatId);
     if (!draft) return this.sendText(chatId, "Пересланное сообщение не найдено. Перешлите его снова.");
     if (!title || title.length > 100) return this.sendText(chatId, "Введите заголовок от 1 до 100 символов.");
-    draft.title = title;
+    await this.broadcasts.saveForwardDraft(chatId, { ...draft, title, stage: "audience" });
     this.pendingInputs.delete(chatId);
+    return this.showForwardAudience(chatId, title);
+  }
+
+  async showForwardAudience(chatId, title) {
     return this.sendText(chatId, `Заголовок: ${title}\nВыберите аудиторию.`, keyboard([
       [{ text: "Всем активным участникам", callback_data: "broadcast_all" }],
       [{ text: "Выбрать группу", callback_data: "broadcast_groups" }],
@@ -499,12 +521,13 @@ export class Bot {
     const count = this.broadcastRecipients(tag).length;
     if (!count) return this.sendText(chatId, "В выбранной аудитории нет активных участников.", keyboard([[{ text: "Назад", callback_data: "broadcast" }]]));
     this.broadcastDrafts.delete(chatId);
-    const forwarded = this.forwardedBroadcasts.get(chatId);
+    const forwarded = this.broadcasts?.getForwardDraft?.(chatId);
     if (forwarded?.title) {
       const content = { ...forwarded.content, text: `${forwarded.title}\n\n${forwarded.content.text || ""}`.trim() };
       if (content.type !== "text" && content.text.length > 1024) return this.sendText(chatId, "Заголовок и подпись вместе превышают 1024 символа. Перешлите сообщение с более короткой подписью.");
-      this.forwardedBroadcasts.delete(chatId);
-      return this.previewBroadcast(chatId, tag, content);
+      const result = await this.previewBroadcast(chatId, tag, content);
+      await this.broadcasts.removeForwardDraft(chatId);
+      return result;
     }
     this.pendingInputs.set(chatId, { type: "broadcast_text", tag });
     return this.sendText(chatId, `Аудитория: ${tag || "все активные участники"} (${count}).\nОтправьте текст (до 3000 символов), файл, фото или голосовое до 20 МБ. Перед отправкой будет предварительный просмотр.`, keyboard([[{ text: "Отмена", callback_data: "broadcast_cancel" }]]));
@@ -604,7 +627,7 @@ export class Bot {
   async cancelBroadcast(chatId) {
     this.broadcastDrafts.delete(chatId);
     this.pendingInputs.delete(chatId);
-    this.forwardedBroadcasts.delete(chatId);
+    await this.broadcasts?.removeForwardDraft?.(chatId);
     return this.sendText(chatId, "Рассылка отменена.", keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
   }
 
@@ -1109,10 +1132,11 @@ export class Bot {
         [{ text: "В меню", callback_data: "menu" }],
       ]));
     }
-    const pages = Math.max(1, Math.ceil(services.length / 8));
+    const groups = personalServiceGroups(services);
+    const pages = Math.max(1, Math.ceil(groups.length / 8));
     page = Math.min(page, pages - 1);
-    const rows = services.slice(page * 8, page * 8 + 8).map((service) => [{
-      text: `${String(service.name).slice(0, 65)} · ${String(service.type).slice(0, 25)}`, callback_data: `my_service:${service.id}`,
+    const rows = groups.slice(page * 8, page * 8 + 8).map((group) => [{
+      text: `${group.name.slice(0, 70)} (${group.services.length})`, callback_data: `my_group:${group.id}:0`,
     }]);
     const nav = [];
     if (page > 0) nav.push({ text: "←", callback_data: `my_accounts:${page - 1}` });
@@ -1120,18 +1144,38 @@ export class Bot {
     if (nav.length) rows.push(nav);
     rows.push([{ text: "Мониторинг аккаунтов бота", callback_data: "monitored_accounts" }]);
     rows.push([{ text: "Назад", callback_data: "menu" }]);
-    return this.sendText(chatId, services.length ? `Мои аккаунты OpsVault (${page + 1}/${pages}):` : "У вас нет доступных аккаунтов сервисов в OpsVault.", keyboard(rows));
+    return this.sendText(chatId, groups.length ? `Мои аккаунты OpsVault · выберите группу (${page + 1}/${pages}):` : "У вас нет доступных аккаунтов сервисов в OpsVault.", keyboard(rows));
+  }
+
+  async showAccountGroup(chatId, userId, groupId, page = 0) {
+    let services;
+    try { ({ services } = await this.personalResources(userId)); }
+    catch { return this.sendText(chatId, "Не удалось получить аккаунты OpsVault. Попробуйте позже.", keyboard([[{ text: "К группам", callback_data: "my_accounts" }]])); }
+    const group = personalServiceGroups(services).find((item) => item.id === groupId);
+    if (!group) return this.sendText(chatId, "Группа недоступна или список аккаунтов изменился.", keyboard([[{ text: "К группам", callback_data: "my_accounts" }]]));
+    const pages = Math.max(1, Math.ceil(group.services.length / 8));
+    page = Math.min(page, pages - 1);
+    const rows = group.services.slice(page * 8, page * 8 + 8).map((service) => [{
+      text: String(service.name).slice(0, 90), callback_data: `my_service:${service.id}`,
+    }]);
+    const nav = [];
+    if (page > 0) nav.push({ text: "←", callback_data: `my_group:${group.id}:${page - 1}` });
+    if (page + 1 < pages) nav.push({ text: "→", callback_data: `my_group:${group.id}:${page + 1}` });
+    if (nav.length) rows.push(nav);
+    rows.push([{ text: "К группам", callback_data: "my_accounts" }]);
+    return this.sendText(chatId, `${group.name} · выберите аккаунт (${page + 1}/${pages}):`, keyboard(rows));
   }
 
   async showPersonalService(chatId, userId, serviceId) {
     const { services } = await this.personalResources(userId);
     const service = services.find((item) => item.id === serviceId);
     if (!service) return this.sendText(chatId, "Аккаунт не найден или доступ отозван.", keyboard([[{ text: "Мои аккаунты", callback_data: "my_accounts" }]]));
+    const group = personalServiceGroups(services).find((item) => item.services.some((account) => account.id === serviceId));
     return this.sendText(chatId, `Аккаунт: ${service.name}\nТип: ${service.type}`, keyboard([
       [{ text: "Получить логин и пароль", callback_data: `secret:service:${service.id}` }],
       ...(service.has_totp ? [[{ text: "Получить код 2FA", callback_data: `totp_service:${service.id}` }]] : []),
       [{ text: "Открыть в OpsVault", url: `https://portalwiki.club/vault/accounts/?account=${service.id}` }],
-      [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
+      [{ text: "К группе", callback_data: group ? `my_group:${group.id}:0` : "my_accounts" }],
     ]));
   }
 
@@ -1151,7 +1195,7 @@ export class Bot {
     if (seconds < 1) return this.sendText(chatId, "Срок кода истёк. Запросите новый.", mainMenuKeyboard());
     let message;
     try {
-      message = await this.telegram.sendMessage(chatId, `Код 2FA: <code>${result.code}</code>\nДействует до ${seconds} сек. Бот удалит сообщение после истечения срока.`, { skipConversationLog: true, protect_content: true, reply_markup: keyboard([[{ text: "Запросить 2FA ещё раз", callback_data: `totp_service:${id}` }]]) });
+      message = await this.telegram.sendMessage(chatId, `Код 2FA: <code>${result.code}</code>\nДействует до ${seconds} сек. Бот удалит сообщение после истечения срока.`, { skipConversationLog: true, protect_content: true, reply_markup: keyboard([[{ text: "Скопировать 2FA", copy_text: { text: result.code } }], [{ text: "Запросить 2FA ещё раз", callback_data: `totp_service:${id}` }]]) });
     } catch { return this.sendText(chatId, "Не удалось отправить код 2FA.", mainMenuKeyboard()); }
     try { await this.secretMessages.add(chatId, message?.message_id, Math.max(requestedAt + result.remaining * 1000 - Date.now(), 1)); }
     catch {
@@ -1178,11 +1222,18 @@ export class Bot {
     if (text.length > 16000) return this.sendText(chatId, "Секрет слишком длинный для отправки. Откройте аккаунт в OpsVault.", mainMenuKeyboard());
     const parts = splitSecret(text, 2500);
     for (let index = 0; index < parts.length; index += 1) {
-      const body = `${parts.length > 1 ? `Часть ${index + 1}/${parts.length}\n` : ""}${parts[index]}\n\nСообщение будет удалено примерно через минуту.`;
+      const body = `${parts.length > 1 ? `Часть ${index + 1}/${parts.length}\n` : ""}${parts[index]}\n\nСообщение будет удалено примерно через три минуты.`;
+      const formatted = escapeHtml(body).replace(/(^|\n)(Логин|Пароль): ([^\n]+)/g, (_match, prefix, label, value) => `${prefix}${label}: <code>${value}</code>`);
       let message;
       const options = { skipConversationLog: true, protect_content: true };
-      if (hasTotp && index === parts.length - 1) options.reply_markup = keyboard([[{ text: "Запросить 2FA ещё раз", callback_data: `totp_service:${id}` }]]);
-      try { message = await this.telegram.sendMessage(chatId, escapeHtml(body), options); }
+      const buttons = [];
+      if (index === 0) {
+        if (credentials.login && credentials.login.length <= 256) buttons.push([{ text: "Скопировать логин", copy_text: { text: credentials.login } }]);
+        if (credentials.password && credentials.password.length <= 256) buttons.push([{ text: "Скопировать пароль", copy_text: { text: credentials.password } }]);
+      }
+      if (hasTotp && index === parts.length - 1) buttons.push([{ text: "Запросить 2FA ещё раз", callback_data: `totp_service:${id}` }]);
+      if (buttons.length) options.reply_markup = keyboard(buttons);
+      try { message = await this.telegram.sendMessage(chatId, formatted, options); }
       catch { return this.sendText(chatId, "Не удалось отправить все части секретов. Уже отправленные части будут удалены; проверьте чат.", mainMenuKeyboard()); }
       try { await this.secretMessages.add(chatId, message?.message_id); }
       catch {
@@ -1534,6 +1585,29 @@ export class Bot {
 
 function keyboard(inlineKeyboard) {
   return { inline_keyboard: inlineKeyboard };
+}
+
+function personalServiceGroups(services) {
+  const candidates = services.map((service) => {
+    const linked = String(service.group_name || "").trim();
+    const name = linked || String(service.name || "Аккаунт").split(/\s*[·•]\s*/u)[0].trim() || "Аккаунт";
+    const base = linked ? name : name.replace(/\s+(?:№|#)?\d+$/u, "").trim() || name;
+    return { service, linked, name, base };
+  });
+  const counts = new Map();
+  for (const item of candidates) {
+    const key = item.base.toLocaleLowerCase("ru-RU");
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const groups = new Map();
+  for (const item of candidates) {
+    const baseKey = item.base.toLocaleLowerCase("ru-RU");
+    const name = item.linked || counts.get(baseKey) > 1 ? item.base : item.name;
+    const key = name.toLocaleLowerCase("ru-RU");
+    if (!groups.has(key)) groups.set(key, { name, id: createHash("sha256").update(key).digest("hex").slice(0, 16), services: [] });
+    groups.get(key).services.push(item.service);
+  }
+  return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, "ru"));
 }
 
 function tagId(tag) {

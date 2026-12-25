@@ -8,15 +8,16 @@ export class BroadcastStore {
     this.directory = path.join(directory, "broadcasts");
     this.filePath = path.join(this.directory, "records.json");
     this.telegram = telegram;
-    this.data = { broadcasts: [], replies: [] };
+    this.data = { broadcasts: [], replies: [], forwardDrafts: {} };
     this.queue = Promise.resolve();
   }
 
   async load() {
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
     await fs.chmod(this.directory, 0o700);
-    try { this.data = JSON.parse(await fs.readFile(this.filePath, "utf8")); }
+    try { this.data = { ...this.data, ...JSON.parse(await fs.readFile(this.filePath, "utf8")) }; }
     catch (error) { if (error.code !== "ENOENT") throw error; }
+    await this.pruneForwardDrafts();
   }
 
   async save() {
@@ -30,6 +31,32 @@ export class BroadcastStore {
   }
 
   get(id) { return this.data.broadcasts.find((item) => item.id === id); }
+
+  async pruneForwardDrafts() {
+    let changed = false;
+    for (const [chatId, draft] of Object.entries(this.data.forwardDrafts)) {
+      if (!draft.expiresAt || draft.expiresAt <= Date.now()) {
+        delete this.data.forwardDrafts[chatId];
+        changed = true;
+      }
+    }
+    if (changed) await this.save();
+  }
+
+  getForwardDraft(chatId) {
+    const draft = this.data.forwardDrafts[String(chatId)];
+    return draft && draft.expiresAt > Date.now() ? draft : null;
+  }
+
+  async saveForwardDraft(chatId, draft) {
+    this.data.forwardDrafts[String(chatId)] = { ...draft, expiresAt: Date.now() + 24 * 60 * 60 * 1000 };
+    await this.save();
+  }
+
+  async removeForwardDraft(chatId) {
+    delete this.data.forwardDrafts[String(chatId)];
+    await this.save();
+  }
 
   async create(draft, authorId) {
     const item = { id: draft.id, authorId: String(authorId), tag: draft.tag, content: draft.content,
