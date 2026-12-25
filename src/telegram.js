@@ -40,6 +40,23 @@ export class TelegramClient {
     if (content.type === "text") return this.sendMessage(chatId, escapeHtml(content.text), { ...extra, skipConversationLog: true });
     const method = { photo: "sendPhoto", document: "sendDocument", voice: "sendVoice" }[content.type];
     if (!method) throw new Error("Неподдерживаемый тип сообщения");
+    if (content.uploadBytes) {
+      const form = new FormData();
+      form.append("chat_id", String(chatId));
+      if (content.text) form.append("caption", content.text);
+      if (extra.reply_markup) form.append("reply_markup", JSON.stringify(extra.reply_markup));
+      let mime = "application/octet-stream";
+      if (content.type === "photo") {
+        const bytes = content.uploadBytes;
+        mime = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? "image/png"
+          : bytes.subarray(0, 4).toString() === "RIFF" && bytes.subarray(8, 12).toString() === "WEBP" ? "image/webp" : "image/jpeg";
+      }
+      form.append(content.type, new Blob([content.uploadBytes], { type: mime }), content.name || "attachment");
+      const response = await fetch(`${this.baseUrl}/${method}`, { method: "POST", body: form, signal: AbortSignal.timeout(60000) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.ok === false) throw new Error("Не удалось отправить вложение в Telegram");
+      return data.result;
+    }
     return this.call(method, { chat_id: chatId, [content.type]: content.fileId,
       ...(content.text ? { caption: content.text } : {}), ...extra });
   }

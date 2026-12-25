@@ -628,7 +628,7 @@ export class Bot {
     const reply = await this.broadcasts.addReply(id, chatId, content);
     const author = this.storage.getUser(item.authorId);
     try {
-      if (author?.status !== "active" || author.role !== "admin") throw new Error("Автор недоступен");
+      if (author?.status !== "active" || (!item.fromPortal && author.role !== "admin")) throw new Error("Автор недоступен");
       await this.sendText(item.authorId, `Ответ на рассылку от ${formatUserShort(sender)}\nРассылка: ${id}`, undefined, true);
       await this.telegram.sendContent(item.authorId, content);
     } catch {
@@ -676,16 +676,16 @@ export class Bot {
     try {
       for (const id of draft.recipients) {
         const sender = this.storage.getUser(chatId);
-        if (sender?.role !== "admin" || sender.status !== "active") break;
+        if (sender?.status !== "active" || (!draft.fromPortal && sender.role !== "admin")) break;
         const user = this.storage.getUser(id);
         if (!user || user.status !== "active" || (draft.tag && !user.tags?.includes(draft.tag))) { skipped++; continue; }
         try {
           await this.broadcasts.addRecipient(draft.id, id);
           const { contents } = broadcastContents(draft);
-          await this.telegram.sendContent(id, contents[0], { reply_markup: keyboard([[{ text: "Ответить", callback_data: `broadcast_reply:${draft.id}` }]]) });
+          await this.sendBroadcastContent(id, contents[0], { reply_markup: keyboard([[{ text: "Ответить", callback_data: `broadcast_reply:${draft.id}` }]]) });
           let attachmentFailed = false;
           for (const attachment of contents.slice(1)) {
-            try { await this.telegram.sendContent(id, attachment, { reply_markup: keyboard([[{ text: "Ответить", callback_data: `broadcast_reply:${draft.id}` }]]) }); }
+            try { await this.sendBroadcastContent(id, attachment, { reply_markup: keyboard([[{ text: "Ответить", callback_data: `broadcast_reply:${draft.id}` }]]) }); }
             catch { attachmentFailed = true; }
           }
           if (attachmentFailed) incomplete++;
@@ -694,9 +694,26 @@ export class Bot {
         catch { await this.broadcasts.removeRecipient(draft.id, id); failed++; }
         await wait(50);
       }
+      const record = this.broadcasts.get(draft.id);
+      if (record) {
+        record.counts = { delivered, failed, skipped, incomplete };
+        record.status = !delivered && (failed || incomplete || skipped) ? "failed" : failed || incomplete || delivered + skipped < draft.recipients.length ? "partial" : "sent";
+        await this.broadcasts.save?.();
+      }
       const sender = this.storage.getUser(chatId);
-      if (sender?.role === "admin" && sender.status === "active") await this.sendText(chatId, `Рассылка завершена.\nДоставлено Telegram: ${delivered}\nНе удалось доставить: ${failed}\nНе все вложения доставлены: ${incomplete}\nПропущено (доступ или тег изменился): ${skipped}`, keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
+      if (sender?.status === "active" && (draft.fromPortal || sender.role === "admin")) {
+        try { await this.sendText(chatId, `Рассылка завершена.\nДоставлено Telegram: ${delivered}\nНе удалось доставить: ${failed}\nНе все вложения доставлены: ${incomplete}\nПропущено (доступ или тег изменился): ${skipped}`, sender.role === "admin" ? keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]) : undefined); }
+        catch { /* Delivery status is already saved even if the notification fails. */ }
+      }
     } finally { this.broadcastsInProgress.delete(chatId); }
+  }
+
+  async sendBroadcastContent(chatId, content, extra) {
+    if (content.localFile && !content.fileId) {
+      const uploadBytes = await this.broadcasts.readFile(content.localFile);
+      return this.telegram.sendContent(chatId, { ...content, uploadBytes }, extra);
+    }
+    return this.telegram.sendContent(chatId, content, extra);
   }
 
   async showConversationUsers(chatId, page) {

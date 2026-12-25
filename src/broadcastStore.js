@@ -17,7 +17,12 @@ export class BroadcastStore {
     await fs.chmod(this.directory, 0o700);
     try { this.data = { ...this.data, ...JSON.parse(await fs.readFile(this.filePath, "utf8")) }; }
     catch (error) { if (error.code !== "ENOENT") throw error; }
+    let interrupted = false;
+    for (const item of this.data.broadcasts) {
+      if (item.status === "sending") { item.status = "interrupted"; interrupted = true; }
+    }
     await this.pruneForwardDrafts();
+    if (interrupted) await this.save();
   }
 
   async save() {
@@ -60,10 +65,10 @@ export class BroadcastStore {
 
   async create(draft, authorId) {
     const item = { id: draft.id, authorId: String(authorId), tag: draft.tag, content: draft.content,
-      recipients: [], createdAt: new Date().toISOString() };
+      recipients: [], createdAt: new Date().toISOString(), status: "sending", fromPortal: Boolean(draft.fromPortal) };
     if (item.content.fileId) item.content = await this.saveFile(item.content);
     item.attachments = [];
-    for (const attachment of draft.attachments || []) item.attachments.push(await this.saveFile(attachment));
+    for (const attachment of draft.attachments || []) item.attachments.push(attachment.localFile && draft.fromPortal ? attachment : await this.saveFile(attachment));
     this.data.broadcasts.push(item);
     await this.save();
     return item;
@@ -95,6 +100,17 @@ export class BroadcastStore {
     const data = await this.telegram.downloadFile(content.fileId);
     await fs.writeFile(path.join(this.directory, filename), data, { mode: 0o600, flag: "wx" });
     return { ...content, localFile: filename };
+  }
+
+  async savePortalFile(content, bytes) {
+    const filename = randomUUID();
+    await fs.writeFile(path.join(this.directory, filename), bytes, { mode: 0o600, flag: "wx" });
+    return { ...content, localFile: filename };
+  }
+
+  async readFile(filename) {
+    if (!/^[a-f0-9-]{36}$/.test(filename)) throw new Error("Invalid file identifier");
+    return fs.readFile(path.join(this.directory, filename));
   }
 
   async markReply(item, delivery) { item.delivery = delivery; await this.save(); }

@@ -1,3 +1,4 @@
+import { BroadcastBridge } from "./broadcastBridge.js";
 import { BroadcastStore } from "./broadcastStore.js";
 import { Bot } from "./bot.js";
 import path from "node:path";
@@ -54,6 +55,10 @@ const bot = new Bot({
   secretMessages,
   bootstrapAdminIds: config.adminIds,
 });
+
+const broadcastBridge = new BroadcastBridge({ broadcasts, storage, identity, bot });
+broadcastBridge.run();
+setInterval(() => broadcastBridge.run(), 15000);
 
 setInterval(() => {
   monitor.checkAll().catch((error) => console.error("Scheduled monitor error:", error));
