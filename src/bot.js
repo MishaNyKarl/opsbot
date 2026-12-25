@@ -557,10 +557,7 @@ export class Bot {
       return this.sendText(chatId, "Этот предпросмотр устарел. Используйте последний предпросмотр.");
     }
     this.pendingInputs.set(chatId, { type: "broadcast_attachments" });
-    if (showMedia) {
-      if (draft.content.type !== "text") await this.telegram.sendContent(chatId, draft.content);
-      for (const attachment of draft.attachments) await this.telegram.sendContent(chatId, attachment);
-    }
+    const { contents, separateText } = broadcastContents(draft);
     const names = draft.attachments.map((item, index) => `${index + 1}. ${item.type === "photo" ? "Изображение" : "Файл"}${item.name ? `: ${item.name}` : ""}`);
     const rows = draft.attachments.map((item, index) => [{
       text: `Удалить ${index + 1}: ${item.type === "photo" ? "изображение" : "файл"}${item.name ? ` ${item.name.slice(0, 30)}` : ""}`,
@@ -568,7 +565,9 @@ export class Bot {
     }]);
     rows.push([{ text: `Отправить (${draft.recipients.length})`, callback_data: `broadcast_send:${draft.id}` }]);
     rows.push([{ text: "Отмена", callback_data: "broadcast_cancel" }]);
-    return this.sendText(chatId, `Предпросмотр рассылки\nАудитория: ${draft.tag || "все активные участники"}\nПолучателей: ${draft.recipients.length}${draft.content.type === "text" ? `\n\n${draft.content.text}` : "\nОсновное сообщение показано выше."}\n\nВложения: ${names.length ? `\n${names.join("\n")}` : "нет"}\n\nМожно отправить ещё до 3 файлов и 3 изображений.`, keyboard(rows), true);
+    const warning = separateText ? "\nДлинный текст будет отдельным сообщением: подпись Telegram ограничена 1024 символами." : "";
+    await this.sendText(chatId, `Предпросмотр рассылки\nАудитория: ${draft.tag || "все активные участники"}\nПолучателей: ${draft.recipients.length}\n\nВложения: ${names.length ? `\n${names.join("\n")}` : "нет"}\n\nМожно добавить до 3 файлов и 3 изображений.${warning}\nНиже — как получатели увидят рассылку.`, keyboard(rows), true);
+    if (showMedia) for (const content of contents) await this.telegram.sendContent(chatId, content);
   }
 
   async askBroadcastReply(chatId, id) {
@@ -645,7 +644,7 @@ export class Bot {
         if (!user || user.status !== "active" || (draft.tag && !user.tags?.includes(draft.tag))) { skipped++; continue; }
         try {
           await this.broadcasts.addRecipient(draft.id, id);
-          const contents = draft.content.type === "text" && !draft.content.text ? [...draft.attachments] : [draft.content, ...draft.attachments];
+          const { contents } = broadcastContents(draft);
           await this.telegram.sendContent(id, contents[0], { reply_markup: keyboard([[{ text: "Ответить", callback_data: `broadcast_reply:${draft.id}` }]]) });
           let attachmentFailed = false;
           for (const attachment of contents.slice(1)) {
@@ -1711,4 +1710,18 @@ function messageContent(message) {
   if (!file?.file_id) return null;
   return { type: photo ? "photo" : message.document ? "document" : "voice", text,
     fileId: file.file_id, size: file.file_size || 0, name: message.document?.file_name || "" };
+}
+
+// Telegram permits up to 1024 UTF-16 code units in a media caption.
+function broadcastContents(draft) {
+  const attachments = draft.attachments.map((item) => ({ ...item }));
+  if (draft.content.type !== "text") return { contents: [draft.content, ...attachments], separateText: false };
+  const text = draft.content.text || "";
+  if (!attachments.length) return { contents: text ? [draft.content] : [], separateText: false };
+  const caption = [text, attachments[0].text].filter(Boolean).join("\n\n");
+  if (caption.length <= 1024) {
+    attachments[0].text = caption;
+    return { contents: attachments, separateText: false };
+  }
+  return { contents: [...(text ? [draft.content] : []), ...attachments], separateText: Boolean(text) };
 }

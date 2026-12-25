@@ -59,7 +59,7 @@ test("user cards manage tags and only admins can edit them", async () => {
 test("group broadcast requires preview and confirmation, excludes inactive users and reports failures", async () => {
   const { bot, sent, callback } = fixture();
   await bot.previewBroadcast("1", "команда", "Объявление");
-  assert.equal(sent.filter((item) => item.text === "Объявление").length, 0);
+  assert.equal(sent.filter((item) => item.id !== "1" && item.text === "Объявление").length, 0);
   const draft = bot.broadcastDrafts.get("1");
   assert.deepEqual(draft.recipients, ["2", "3"]);
   let done;
@@ -67,10 +67,10 @@ test("group broadcast requires preview and confirmation, excludes inactive users
   bot.deliverBroadcast = (...args) => { done = originalDeliver(...args); return done; };
   await callback("1", `broadcast_send:${draft.id}`);
   await done;
-  assert.deepEqual(sent.filter((item) => item.text === "Объявление").map((item) => item.id), ["2", "3"]);
+  assert.deepEqual(sent.filter((item) => item.id !== "1" && item.text === "Объявление").map((item) => item.id), ["2", "3"]);
   assert.ok(sent.some((item) => /Доставлено Telegram: 1/.test(item.text) && /Не удалось доставить: 1/.test(item.text)));
   await callback("1", `broadcast_send:${draft.id}`);
-  assert.equal(sent.filter((item) => item.text === "Объявление").length, 2);
+  assert.equal(sent.filter((item) => item.id !== "1" && item.text === "Объявление").length, 2);
 });
 
 test("broadcast rejects a changed audience and an unapproved sender", async () => {
@@ -80,7 +80,7 @@ test("broadcast rejects a changed audience and an unapproved sender", async () =
   users[1].status = "pending";
   await callback("1", `broadcast_send:${id}`);
   assert.match(sent.at(-1).text, /Состав аудитории изменился/);
-  assert.equal(sent.filter((item) => item.text === "Всем привет").length, 0);
+  assert.equal(sent.filter((item) => item.id !== "1" && item.text === "Всем привет").length, 0);
   await callback("3", "broadcast_all");
   assert.match(sent.at(-1).text, /только администратору/);
   assert.equal(bot.pendingInputs.has("3"), false);
@@ -118,7 +118,7 @@ test("forwarded message prompts for title and audience before preview and delive
   await callback("1", "broadcast_all");
   const draft = bot.broadcastDrafts.get("1");
   assert.equal(draft.content.text, "Lemonad\n\nПраздничные дни");
-  assert.match(sent.at(-1).text, /Предпросмотр/);
+  assert.match(sent.at(-2).text, /Предпросмотр/);
   assert.equal(sent.filter((item) => item.id === "2" && item.text === draft.content.text).length, 0);
 });
 
@@ -156,7 +156,7 @@ test("draft accepts three files and three photos, supports removal and delivers 
   await callback("1", `broadcast_remove:${draft.id}:1`);
   assert.equal(draft.attachments.length, 5);
   assert.ok(!draft.attachments.some((item) => item.fileId === "doc1"));
-  assert.match(sent.at(-1).text, /doc0.pdf/);
+  assert.match(sent.findLast((item) => item.text.includes("Предпросмотр рассылки")).text, /doc0.pdf/);
   let done;
   const deliver = bot.deliverBroadcast.bind(bot);
   bot.deliverBroadcast = (...args) => { done = deliver(...args); return done; };
@@ -176,14 +176,16 @@ test("a first photo counts toward the limit and can be removed", async () => {
   assert.equal(draft.attachments[0].fileId, "initial");
   await callback("1", `broadcast_remove:${draft.id}:0`);
   assert.equal(draft.attachments.length, 0);
-  assert.match(sent.at(-1).text, /Вложения: нет/);
+  assert.match(sent.findLast((item) => item.text.includes("Предпросмотр рассылки")).text, /Вложения: нет/);
 });
 
 test("partial attachment delivery is reported and the recipient can still reply", async () => {
   const { bot, sent, callback, broadcasts } = fixture();
   await bot.previewBroadcast("1", "команда", "Сообщение");
   await bot.handleMessage({ chat: { id: 1, type: "private" }, from: { id: 1 }, document: { file_id: "missing", file_name: "file.txt", file_size: 1 } });
+  await bot.handleMessage({ chat: { id: 1, type: "private" }, from: { id: 1 }, photo: [{ file_id: "good", file_size: 1 }] });
   const draft = bot.broadcastDrafts.get("1");
+  draft.attachments.reverse();
   const send = bot.telegram.sendContent.bind(bot.telegram);
   bot.telegram.sendContent = async (id, content, extra) => {
     if (String(id) === "2" && content.fileId === "missing") throw new Error("offline");
@@ -196,4 +198,45 @@ test("partial attachment delivery is reported and the recipient can still reply"
   await done;
   assert.ok(sent.some((item) => /Не все вложения доставлены: 1/.test(item.text)));
   assert.ok(broadcasts.get(draft.id).recipients.includes("2"));
+});
+
+
+test("preview and delivery show a photo with text as its caption", async () => {
+  const { bot, sent, callback } = fixture();
+  await bot.previewBroadcast("1", "команда", "Заголовок\nТекст");
+  await bot.handleMessage({ chat: { id: 1, type: "private" }, from: { id: 1 }, photo: [{ file_id: "photo", file_size: 1 }] });
+  const control = sent.at(-2);
+  const preview = sent.at(-1);
+  assert.match(control.text, /Предпросмотр рассылки/);
+  assert.equal(preview.content.type, "photo");
+  assert.equal(preview.content.text, "Заголовок\nТекст");
+  const draft = bot.broadcastDrafts.get("1");
+  let done;
+  const deliver = bot.deliverBroadcast.bind(bot);
+  bot.deliverBroadcast = (...args) => { done = deliver(...args); return done; };
+  await callback("1", `broadcast_send:${draft.id}`);
+  await done;
+  const recipient = sent.filter((item) => item.id === "2" && item.content);
+  assert.equal(recipient.length, 1);
+  assert.equal(recipient[0].content.type, "photo");
+  assert.equal(recipient[0].content.text, "Заголовок\nТекст");
+  assert.equal(recipient[0].extra.reply_markup.inline_keyboard[0][0].text, "Ответить");
+});
+
+test("long text is delivered separately without truncation and the preview explains why", async () => {
+  const { bot, sent, callback } = fixture();
+  const text = "я".repeat(1025);
+  await bot.previewBroadcast("1", "команда", text);
+  await bot.handleMessage({ chat: { id: 1, type: "private" }, from: { id: 1 }, document: { file_id: "f", file_size: 1, file_name: "f.txt" }, caption: "подпись" });
+  assert.match(sent.at(-3).text, /ограничена 1024/);
+  assert.equal(sent.at(-2).content.text, text);
+  assert.equal(sent.at(-1).content.text, "подпись");
+  const draft = bot.broadcastDrafts.get("1");
+  let done;
+  const deliver = bot.deliverBroadcast.bind(bot);
+  bot.deliverBroadcast = (...args) => { done = deliver(...args); return done; };
+  await callback("1", `broadcast_send:${draft.id}`);
+  await done;
+  const recipient = sent.filter((item) => item.id === "2" && item.content);
+  assert.deepEqual(recipient.map((item) => item.content.text), [text, "подпись"]);
 });
