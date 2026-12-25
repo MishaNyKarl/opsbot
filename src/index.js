@@ -1,3 +1,4 @@
+import { BroadcastStore } from "./broadcastStore.js";
 import { Bot } from "./bot.js";
 import path from "node:path";
 import { ConversationLog } from "./conversationLog.js";
@@ -27,6 +28,8 @@ const conversations = new ConversationLog(path.join(path.dirname(config.dataFile
 await conversations.load();
 setInterval(() => conversations.prune().catch(() => console.error("Не удалось очистить журнал диалогов")), 24 * 60 * 60 * 1000);
 const telegram = new TelegramClient(config.telegramToken, { conversations, storage });
+const broadcasts = new BroadcastStore(path.dirname(config.dataFile), telegram);
+await broadcasts.load();
 const identity = new OpsvaultIdentity({ baseUrl: config.opsvaultBaseUrl, secret: config.opsbotIntegrationSecret });
 let secretMessages = new SecretMessages(path.join(path.dirname(config.dataFile), "secret-message-deletions.json"), telegram);
 try {
@@ -43,6 +46,7 @@ const bot = new Bot({
   storage,
   telegram,
   conversations,
+  broadcasts,
   monitor,
   serverMonitor,
   identity,

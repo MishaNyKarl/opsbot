@@ -11,8 +11,9 @@ const SERVICE_NAMES = {
 };
 
 export class Bot {
-  constructor({ storage, telegram, conversations, monitor, serverMonitor, identity, secretMessages, bootstrapAdminIds }) {
+  constructor({ storage, telegram, conversations, broadcasts, monitor, serverMonitor, identity, secretMessages, bootstrapAdminIds }) {
     this.conversations = conversations;
+    this.broadcasts = broadcasts;
     this.storage = storage;
     this.telegram = telegram;
     this.monitor = monitor;
@@ -24,6 +25,7 @@ export class Bot {
     this.offset = 0;
     this.pendingInputs = new Map();
     this.broadcastDrafts = new Map();
+    this.forwardedBroadcasts = new Map();
     this.broadcastsInProgress = new Set();
   }
 
@@ -33,7 +35,7 @@ export class Bot {
         const updates = await this.telegram.getUpdates(this.offset, 30);
         for (const update of updates) {
           this.offset = update.update_id + 1;
-          if (update.message?.text) await this.handleMessage(update.message);
+          if (update.message) await this.handleMessage(update.message);
           if (update.callback_query) await this.handleCallback(update.callback_query);
         }
       } catch (error) {
@@ -44,11 +46,12 @@ export class Bot {
   }
 
   async handleMessage(message) {
+    if (!message.chat || !message.from) return;
     const chatId = String(message.chat.id);
     if (message.chat.type !== "private" || chatId !== String(message.from.id)) return;
     await this.ensureUser(message);
 
-    const text = message.text.trim();
+    const text = (message.text || "").trim();
     const pending = this.pendingInputs.get(chatId);
     await this.recordConversation(chatId, "incoming", text, { pending: pending?.type });
 
@@ -57,6 +60,15 @@ export class Bot {
         if (text === "/start") return await this.requestReapproval(chatId);
         return await this.sendText(chatId, "Ваш доступ к боту находится в архиве. Отправьте /start, чтобы запросить повторное подтверждение.");
       }
+      if (pending?.type === "broadcast_reply" && !text.startsWith("/")) return await this.saveBroadcastReply(message, pending.id);
+      if (pending?.type === "forward_title" && !text.startsWith("/")) return await this.adminOnly(chatId, message.from.id, () => this.setForwardTitle(chatId, text));
+      if ((message.forward_origin || message.forward_date || message.forward_from || message.forward_from_chat) && this.storage.getUser(chatId)?.role === "admin" && this.storage.getUser(chatId)?.status === "active") {
+        return await this.offerForwardedBroadcast(chatId, message);
+      }
+      if (pending?.type === "broadcast_text" && !text.startsWith("/")) {
+        return await this.adminOnly(chatId, message.from.id, () => this.previewBroadcast(chatId, pending.tag, messageContent(message)));
+      }
+      if (!text) return await this.sendText(chatId, "Для отправки файла выберите рассылку или нажмите «Ответить» под сообщением.");
       if (pending?.type === "opsvault_signup" && !text.startsWith("/")) return await this.handleOpsvaultSignup(message, pending, text);
       if (this.identity?.configured && (text === "/start" || !this.storage.getUser(message.from.id).opsvaultPrompted || this.storage.getUser(message.from.id).opsvaultLinked)) {
         const user = this.storage.getUser(message.from.id);
@@ -160,7 +172,11 @@ export class Bot {
         return await this.showDomainAlerts(chatId, userId, data.slice("domain_alerts:".length));
       }
 
-      if (data === "broadcast") return await this.adminOnly(chatId, userId, () => this.showBroadcastMenu(chatId));
+      if (/^broadcast_reply:[a-f0-9]{16}$/.test(data)) return await this.askBroadcastReply(chatId, data.split(":")[1]);
+      if (data === "broadcast_reply_done") return await this.sendText(chatId, "Ответ завершён.", mainMenuKeyboard());
+      if (data === "forward_broadcast") return await this.adminOnly(chatId, userId, () => this.askForwardTitle(chatId));
+      if (data === "forward_cancel") { this.forwardedBroadcasts.delete(chatId); return await this.sendText(chatId, "Пересланное сообщение отменено.", mainMenuKeyboard()); }
+      if (data === "broadcast") { this.forwardedBroadcasts.delete(chatId); return await this.adminOnly(chatId, userId, () => this.showBroadcastMenu(chatId)); }
       if (data === "broadcast_all") return await this.adminOnly(chatId, userId, () => this.askBroadcastText(chatId, null));
       if (data === "broadcast_groups") return await this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, 0));
       if (/^broadcast_groups:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, Number(data.split(":")[1])));
@@ -400,7 +416,7 @@ export class Bot {
   }
 
   async showBroadcastMenu(chatId) {
-    return this.sendText(chatId, "Рассылки: сообщение получат активные участники бота. Сначала выберите аудиторию, затем введите текст и подтвердите отправку.", keyboard([
+    return this.sendText(chatId, "Рассылки: сообщение получат активные участники бота. Сначала выберите аудиторию, затем отправьте текст, файл, фото или голосовое и подтвердите отправку.", keyboard([
       [{ text: "Всем активным участникам", callback_data: "broadcast_all" }],
       [{ text: "Выбрать группу", callback_data: "broadcast_groups" }],
       [{ text: "Пользователи и теги", callback_data: "buyers" }],
@@ -444,31 +460,104 @@ export class Bot {
     return this.askBroadcastText(chatId, tag);
   }
 
+  async offerForwardedBroadcast(chatId, message) {
+    const content = messageContent(message);
+    if (!content || (content.size || 0) > 20 * 1024 * 1024 || (content.text || "").length > 2900) return this.sendText(chatId, "Для рассылки перешлите текст до 2900 символов, файл, фото или голосовое до 20 МБ.");
+    this.pendingInputs.delete(chatId);
+    this.forwardedBroadcasts.set(chatId, { content });
+    return this.sendText(chatId, "Создать рассылку из пересланного сообщения?", keyboard([
+      [{ text: "Создать рассылку", callback_data: "forward_broadcast" }],
+      [{ text: "Отмена", callback_data: "forward_cancel" }],
+    ]));
+  }
+
+  async askForwardTitle(chatId) {
+    if (!this.forwardedBroadcasts.has(chatId)) return this.sendText(chatId, "Пересланное сообщение не найдено. Перешлите его снова.");
+    this.pendingInputs.set(chatId, { type: "forward_title" });
+    return this.sendText(chatId, "Введите заголовок или источник рассылки, например Lemonad (до 100 символов).", keyboard([[{ text: "Отмена", callback_data: "forward_cancel" }]]));
+  }
+
+  async setForwardTitle(chatId, title) {
+    const draft = this.forwardedBroadcasts.get(chatId);
+    if (!draft) return this.sendText(chatId, "Пересланное сообщение не найдено. Перешлите его снова.");
+    if (!title || title.length > 100) return this.sendText(chatId, "Введите заголовок от 1 до 100 символов.");
+    draft.title = title;
+    this.pendingInputs.delete(chatId);
+    return this.sendText(chatId, `Заголовок: ${title}\nВыберите аудиторию.`, keyboard([
+      [{ text: "Всем активным участникам", callback_data: "broadcast_all" }],
+      [{ text: "Выбрать группу", callback_data: "broadcast_groups" }],
+      [{ text: "Отмена", callback_data: "forward_cancel" }],
+    ]));
+  }
+
   async askBroadcastText(chatId, tag) {
     const count = this.broadcastRecipients(tag).length;
     if (!count) return this.sendText(chatId, "В выбранной аудитории нет активных участников.", keyboard([[{ text: "Назад", callback_data: "broadcast" }]]));
     this.broadcastDrafts.delete(chatId);
+    const forwarded = this.forwardedBroadcasts.get(chatId);
+    if (forwarded?.title) {
+      const content = { ...forwarded.content, text: `${forwarded.title}\n\n${forwarded.content.text || ""}`.trim() };
+      if (content.type !== "text" && content.text.length > 1024) return this.sendText(chatId, "Заголовок и подпись вместе превышают 1024 символа. Перешлите сообщение с более короткой подписью.");
+      this.forwardedBroadcasts.delete(chatId);
+      return this.previewBroadcast(chatId, tag, content);
+    }
     this.pendingInputs.set(chatId, { type: "broadcast_text", tag });
-    return this.sendText(chatId, `Аудитория: ${tag || "все активные участники"} (${count}).\nВведите текст сообщения, до 3000 символов. Перед отправкой будет предварительный просмотр.`, keyboard([[{ text: "Отмена", callback_data: "broadcast_cancel" }]]));
+    return this.sendText(chatId, `Аудитория: ${tag || "все активные участники"} (${count}).\nОтправьте текст (до 3000 символов), файл, фото или голосовое до 20 МБ. Перед отправкой будет предварительный просмотр.`, keyboard([[{ text: "Отмена", callback_data: "broadcast_cancel" }]]));
   }
 
-  async previewBroadcast(chatId, tag, text) {
-    if (!text || text.length > 3000) {
+  async previewBroadcast(chatId, tag, input) {
+    const content = typeof input === "string" ? { type: "text", text: input } : input;
+    if (!content || (content.type === "text" && (!content.text || content.text.length > 3000)) || (content.type !== "text" && content.size > 20 * 1024 * 1024)) {
       this.pendingInputs.set(chatId, { type: "broadcast_text", tag });
-      return this.sendText(chatId, "Введите текст длиной от 1 до 3000 символов.", keyboard([[{ text: "Отмена", callback_data: "broadcast_cancel" }]]));
+      return this.sendText(chatId, "Отправьте текст до 3000 символов, файл, фото или голосовое до 20 МБ.", keyboard([[{ text: "Отмена", callback_data: "broadcast_cancel" }]]));
     }
     const recipients = this.broadcastRecipients(tag).map((user) => user.telegramId).sort();
     if (!recipients.length) return this.sendText(chatId, "В выбранной аудитории больше нет активных участников.", keyboard([[{ text: "Назад", callback_data: "broadcast" }]]));
     const id = randomBytes(8).toString("hex");
-    this.broadcastDrafts.set(chatId, { id, tag, text, recipients });
-    return this.sendText(chatId, `Предпросмотр рассылки\nАудитория: ${tag || "все активные участники"}\nПолучателей: ${recipients.length}\n\n${text}`, keyboard([
+    this.pendingInputs.delete(chatId);
+    this.broadcastDrafts.set(chatId, { id, tag, content, recipients });
+    if (content.type !== "text") await this.telegram.sendContent(chatId, content);
+    return this.sendText(chatId, `Предпросмотр рассылки\nАудитория: ${tag || "все активные участники"}\nПолучателей: ${recipients.length}${content.type === "text" ? `\n\n${content.text}` : "\nСодержимое показано выше."}`, keyboard([
       [{ text: `Отправить (${recipients.length})`, callback_data: `broadcast_send:${id}` }],
       [{ text: "Отмена", callback_data: "broadcast_cancel" }],
     ]), true);
   }
 
+  async askBroadcastReply(chatId, id) {
+    const item = this.broadcasts?.get(id);
+    const user = this.storage.getUser(chatId);
+    if (!item || user?.status !== "active" || !item.recipients.includes(chatId)) return this.sendText(chatId, "Ответ на эту рассылку недоступен.");
+    this.pendingInputs.set(chatId, { type: "broadcast_reply", id });
+    return this.sendText(chatId, "Отправьте текст, файл, фото или голосовое до 20 МБ. Можно отправить несколько сообщений; затем нажмите «Готово».", keyboard([[{ text: "Готово", callback_data: "broadcast_reply_done" }]]));
+  }
+
+  async saveBroadcastReply(message, id) {
+    const chatId = String(message.from.id);
+    const item = this.broadcasts?.get(id);
+    const sender = this.storage.getUser(chatId);
+    if (!item || sender?.status !== "active" || !item.recipients.includes(chatId)) {
+      this.pendingInputs.delete(chatId);
+      return this.sendText(chatId, "Ответ на эту рассылку недоступен.");
+    }
+    const content = messageContent(message);
+    if (!content || (content.size || 0) > 20 * 1024 * 1024 || (content.text || "").length > 3000) return this.sendText(chatId, "Поддерживаются текст до 3000 символов, файл, фото или голосовое до 20 МБ.");
+    const reply = await this.broadcasts.addReply(id, chatId, content);
+    const author = this.storage.getUser(item.authorId);
+    try {
+      if (author?.status !== "active" || author.role !== "admin") throw new Error("Автор недоступен");
+      await this.sendText(item.authorId, `Ответ на рассылку от ${formatUserShort(sender)}\nРассылка: ${id}`, undefined, true);
+      await this.telegram.sendContent(item.authorId, content);
+    } catch {
+      await this.broadcasts.markReply(reply, "failed");
+      return this.sendText(chatId, "Ответ сохранён, но отправить автору не удалось. Сообщите администратору.", keyboard([[{ text: "Готово", callback_data: "broadcast_reply_done" }]]));
+    }
+    await this.broadcasts.markReply(reply, "delivered");
+    return this.sendText(chatId, "Ответ сохранён и отправлен автору рассылки.", keyboard([[{ text: "Готово", callback_data: "broadcast_reply_done" }]]));
+  }
+
   async cancelBroadcast(chatId) {
     this.broadcastDrafts.delete(chatId);
+    this.forwardedBroadcasts.delete(chatId);
     return this.sendText(chatId, "Рассылка отменена.", keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
   }
 
@@ -481,6 +570,8 @@ export class Bot {
       this.broadcastDrafts.delete(chatId);
       return this.sendText(chatId, "Состав аудитории изменился. Создайте рассылку заново, чтобы проверить получателей.", keyboard([[{ text: "К рассылкам", callback_data: "broadcast" }]]));
     }
+    if (!this.broadcasts) return this.sendText(chatId, "Хранилище рассылок недоступно.");
+    await this.broadcasts.create(draft, chatId);
     this.broadcastDrafts.delete(chatId);
     this.broadcastsInProgress.add(chatId);
     void this.deliverBroadcast(chatId, draft).catch(() => console.error("Не удалось завершить рассылку"));
@@ -495,8 +586,12 @@ export class Bot {
         if (sender?.role !== "admin" || sender.status !== "active") break;
         const user = this.storage.getUser(id);
         if (!user || user.status !== "active" || (draft.tag && !user.tags?.includes(draft.tag))) { skipped++; continue; }
-        try { await this.sendText(id, draft.text); delivered++; }
-        catch { failed++; }
+        try {
+          await this.broadcasts.addRecipient(draft.id, id);
+          await this.telegram.sendContent(id, draft.content, { reply_markup: keyboard([[{ text: "Ответить", callback_data: `broadcast_reply:${draft.id}` }]]) });
+          delivered++;
+        }
+        catch { await this.broadcasts.removeRecipient(draft.id, id); failed++; }
         await wait(50);
       }
       const sender = this.storage.getUser(chatId);
@@ -1542,4 +1637,14 @@ function formatUserShort(user) {
 
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function messageContent(message) {
+  const text = (message.text ?? message.caption ?? "").trim();
+  if (message.text) return { type: "text", text };
+  const photo = message.photo?.at(-1);
+  const file = photo || message.document || message.voice;
+  if (!file?.file_id) return null;
+  return { type: photo ? "photo" : message.document ? "document" : "voice", text,
+    fileId: file.file_id, size: file.file_size || 0, name: message.document?.file_name || "" };
 }
