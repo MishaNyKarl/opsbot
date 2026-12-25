@@ -155,6 +155,7 @@ export class Bot {
       if (data === "my_accounts") return await this.showBuyerAccounts(chatId, userId);
       if (/^my_accounts:\d+$/.test(data)) return await this.showBuyerAccounts(chatId, userId, Number(data.split(":")[1]));
       if (/^my_service:\d+$/.test(data)) return await this.showPersonalService(chatId, userId, Number(data.split(":")[1]));
+      if (/^totp_service:\d+$/.test(data)) return await this.requestServiceTotp(chatId, userId, Number(data.split(":")[1]));
       if (data === "monitored_accounts") return await this.showMonitoredAccounts(chatId, userId);
       if (/^secret:(service|server):\d+$/.test(data)) {
         const [, kind, id] = data.split(":");
@@ -1131,9 +1132,35 @@ export class Bot {
     if (!service) return this.sendText(chatId, "Аккаунт не найден или доступ отозван.", keyboard([[{ text: "Мои аккаунты", callback_data: "my_accounts" }]]));
     return this.sendText(chatId, `Аккаунт: ${service.name}\nТип: ${service.type}`, keyboard([
       [{ text: "Получить логин и пароль", callback_data: `secret:service:${service.id}` }],
+      ...(service.has_totp ? [[{ text: "Получить код 2FA", callback_data: `totp_service:${service.id}` }]] : []),
       [{ text: "Открыть в OpsVault", url: `https://portalwiki.club/vault/accounts/?account=${service.id}` }],
       [{ text: "Мои аккаунты", callback_data: "my_accounts" }],
     ]));
+  }
+
+  async requestServiceTotp(chatId, userId, id) {
+    const user = this.storage.getUser(userId);
+    if (!user || user.status !== "active" || !this.secretMessages) return this.sendText(chatId, "Безопасная выдача временно недоступна.", mainMenuKeyboard());
+    let result;
+    const requestedAt = Date.now();
+    try { result = await this.identity.totp(user, id); }
+    catch { return this.sendText(chatId, "Не удалось получить код 2FA. Проверьте доступ и настройку аккаунта в OpsVault.", mainMenuKeyboard()); }
+    if (!/^\d{6}$/.test(result?.code) || !Number.isInteger(result.remaining) || result.remaining < 1 || result.remaining > 30) return this.sendText(chatId, "Код 2FA временно недоступен.", mainMenuKeyboard());
+    let current;
+    try { current = await this.personalResources(userId); }
+    catch { return this.sendText(chatId, "Не удалось повторно проверить доступ. Код не отправлен.", mainMenuKeyboard()); }
+    if (!current.services.some((item) => item.id === id && item.has_totp)) return this.sendText(chatId, "Доступ к аккаунту или 2FA отозван. Код не отправлен.", mainMenuKeyboard());
+    const seconds = Math.floor((requestedAt + result.remaining * 1000 - Date.now()) / 1000);
+    if (seconds < 1) return this.sendText(chatId, "Срок кода истёк. Запросите новый.", mainMenuKeyboard());
+    let message;
+    try {
+      message = await this.telegram.sendMessage(chatId, `Код 2FA: <code>${result.code}</code>\nДействует до ${seconds} сек. Бот удалит сообщение после истечения срока.`, { skipConversationLog: true, protect_content: true });
+    } catch { return this.sendText(chatId, "Не удалось отправить код 2FA.", mainMenuKeyboard()); }
+    try { await this.secretMessages.add(chatId, message?.message_id, Math.max(requestedAt + result.remaining * 1000 - Date.now(), 1)); }
+    catch {
+      try { if (message?.message_id) await this.telegram.deleteMessage(chatId, message.message_id); } catch {}
+      return this.sendText(chatId, "Не удалось запланировать удаление кода. Удалите сообщение вручную, если оно осталось в чате.", mainMenuKeyboard());
+    }
   }
 
   async askSecretConfirmation(chatId, userId, kind, id) {

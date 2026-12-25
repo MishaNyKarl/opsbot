@@ -24,6 +24,7 @@ export class OpsvaultIdentity {
   status(user) { return this.call("link/status", this.identity(user)); }
   inspect(users) { return this.call("link/inspect", { telegram_ids: users.map((user) => Number(user.telegramId)) }); }
   resources(user) { return this.call("resources", this.identity(user)); }
+  totp(user, targetId) { return this.call("totp", { ...this.identity(user), target_id: Number(targetId) }); }
   secret(user, kind, targetId) { return this.call("secret", { ...this.identity(user), kind, target_id: Number(targetId) }); }
   start(user) { return this.call("link/start", this.identity(user)); }
   register(user) { return this.call("register", { ...this.identity(user), ...user.opsvaultDraft }); }

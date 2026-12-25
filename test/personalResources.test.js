@@ -208,3 +208,32 @@ test("failed secret deletion warns the recipient and retries later", async () =>
     assert.equal(warnings.length, 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("2FA is shown only on request, protected, logged by OpsVault and scheduled for expiry", async () => {
+  const f = fixture();
+  const resources = f.identity.resources;
+  f.identity.resources = async (user) => {
+    const result = await resources(user);
+    for (const service of result.services) service.has_totp = true;
+    return result;
+  };
+  let requests = 0;
+  f.identity.totp = async () => { requests++; return { code: "123456", remaining: 30 }; };
+  await f.callback("1", "my_service:5");
+  assert.equal(requests, 0);
+  assert.ok(f.sent.at(-1).extra.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === "totp_service:5"));
+  await f.callback("1", "totp_service:5");
+  assert.equal(requests, 1);
+  const code = f.sent.find((item) => item.text.includes("123456"));
+  assert.equal(code.extra.protect_content, true);
+  assert.equal(code.extra.skipConversationLog, true);
+  assert.ok(f.queued[0][2] > 0 && f.queued[0][2] <= 30000);
+});
+
+test("2FA is not sent when access is revoked during the request", async () => {
+  const f = fixture();
+  f.identity.totp = async () => { f.allowed.delete("1"); return { code: "123456", remaining: 30 }; };
+  await f.callback("1", "totp_service:5");
+  assert.equal(f.sent.some((item) => item.text.includes("123456")), false);
+  assert.match(f.sent.at(-1).text, /отозван/);
+});
