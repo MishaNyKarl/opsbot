@@ -130,10 +130,10 @@ export class Bot {
       if (data === "menu") return await this.showMainMenu(chatId, userId);
       if (data === "help") return await this.showHelp(chatId, userId);
       if (data === "servers") return await this.showServers(chatId, userId);
-      if (/^my_servers:\d+$/.test(data)) return await this.showServers(chatId, userId, Number(data.split(":")[1]));
+      if (/^my_servers:\d+$/.test(data)) return await this.pageTransition(query, () => this.showServers(chatId, userId, Number(data.split(":")[1])));
       if (/^my_server:\d+(?::\d+)?$/.test(data)) {
         const [, id, page = "0"] = data.split(":");
-        return await this.showPersonalServer(chatId, userId, Number(id), Number(page));
+        return await this.pageTransition(query, () => this.showPersonalServer(chatId, userId, Number(id), Number(page)));
       }
       if (data === "manual_servers") return await this.adminOnly(chatId, userId, () => this.showManualServers(chatId));
       if (data === "check_servers") return await this.checkVisibleServersNow(chatId, userId);
@@ -157,10 +157,10 @@ export class Bot {
         return await this.adminOnly(chatId, userId, () => this.removeServer(chatId, data.slice("confirm_remove_server:".length)));
       }
       if (data === "my_accounts") return await this.showBuyerAccounts(chatId, userId);
-      if (/^my_accounts:\d+$/.test(data)) return await this.showBuyerAccounts(chatId, userId, Number(data.split(":")[1]));
+      if (/^my_accounts:\d+$/.test(data)) return await this.pageTransition(query, () => this.showBuyerAccounts(chatId, userId, Number(data.split(":")[1])));
       if (/^my_group:[a-f0-9]{16}:\d+$/.test(data)) {
         const [, groupId, page] = data.split(":");
-        return await this.showAccountGroup(chatId, userId, groupId, Number(page));
+        return await this.pageTransition(query, () => this.showAccountGroup(chatId, userId, groupId, Number(page)));
       }
       if (/^my_service:\d+$/.test(data)) return await this.showPersonalService(chatId, userId, Number(data.split(":")[1]));
       if (/^totp_service:\d+$/.test(data)) return await this.requestServiceTotp(chatId, userId, Number(data.split(":")[1]));
@@ -193,7 +193,7 @@ export class Bot {
       if (data === "broadcast") { await this.broadcasts?.removeForwardDraft?.(chatId); return await this.adminOnly(chatId, userId, () => this.showBroadcastMenu(chatId)); }
       if (data === "broadcast_all") return await this.adminOnly(chatId, userId, () => this.askBroadcastText(chatId, null));
       if (data === "broadcast_groups") return await this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, 0));
-      if (/^broadcast_groups:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, Number(data.split(":")[1])));
+      if (/^broadcast_groups:\d+$/.test(data)) return await this.pageTransition(query, () => this.adminOnly(chatId, userId, () => this.showBroadcastGroups(chatId, Number(data.split(":")[1]))));
       if (/^broadcast_group:[a-f0-9]{16}$/.test(data)) return await this.adminOnly(chatId, userId, () => this.askBroadcastGroup(chatId, data.split(":")[1]));
       if (/^broadcast_remove:[a-f0-9]{16}:\d+$/.test(data)) {
         const [, id, index] = data.split(":");
@@ -204,10 +204,10 @@ export class Bot {
       if (data === "broadcast_cancel") return await this.adminOnly(chatId, userId, () => this.cancelBroadcast(chatId));
       if (/^tag_user:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.askUserTags(chatId, data.split(":")[1]));
       if (data === "conversation_users") return await this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, 0));
-      if (/^conversation_users:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, Number(data.split(":")[1])));
+      if (/^conversation_users:\d+$/.test(data)) return await this.pageTransition(query, () => this.adminOnly(chatId, userId, () => this.showConversationUsers(chatId, Number(data.split(":")[1]))));
       if (/^conversation:\d+:\d+$/.test(data)) {
         const [, targetId, page] = data.split(":");
-        return await this.adminOnly(chatId, userId, () => this.showConversation(chatId, targetId, Number(page)));
+        return await this.pageTransition(query, () => this.adminOnly(chatId, userId, () => this.showConversation(chatId, targetId, Number(page))));
       }
       if (data === "admin") return await this.adminOnly(chatId, userId, () => this.showAdminMenu(chatId));
       if (data === "pending_users") return await this.adminOnly(chatId, userId, () => this.showPendingUsers(chatId));
@@ -215,9 +215,9 @@ export class Bot {
         return await this.adminOnly(chatId, userId, () => this.approveUser(chatId, data.slice("approve:".length)));
       }
       if (data === "buyers") return await this.adminOnly(chatId, userId, () => this.showBuyers(chatId));
-      if (/^buyers:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1])));
+      if (/^buyers:\d+$/.test(data)) return await this.pageTransition(query, () => this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1]))));
       if (data === "archived_users") return await this.adminOnly(chatId, userId, () => this.showBuyers(chatId, 0, true));
-      if (/^archived_users:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1]), true));
+      if (/^archived_users:\d+$/.test(data)) return await this.pageTransition(query, () => this.adminOnly(chatId, userId, () => this.showBuyers(chatId, Number(data.split(":")[1]), true)));
       if (/^archive_user:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.confirmArchiveUser(chatId, data.split(":")[1]));
       if (/^archive_confirm:\d+$/.test(data)) return await this.adminOnly(chatId, userId, () => this.archiveUser(chatId, data.split(":")[1]));
       if (data.startsWith("buyer:")) {
@@ -434,6 +434,17 @@ export class Bot {
     catch { console.error("Не удалось записать событие диалога"); }
   }
 
+  async pageTransition(query, render) {
+    const result = await render();
+    const button = query.message.reply_markup?.inline_keyboard?.flat().find((item) => item.callback_data === query.data);
+    const previousId = query.message.message_id;
+    if (button && /[←→]/u.test(button.text) && Number.isSafeInteger(previousId) && Number.isSafeInteger(result?.message_id) && previousId !== result.message_id) {
+      try { await this.telegram.deleteMessage(String(query.message.chat.id), previousId); }
+      catch { /* The new page remains available if Telegram cannot remove the old one. */ }
+    }
+    return result;
+  }
+
   async showBroadcastMenu(chatId) {
     return this.sendText(chatId, "Рассылки: сообщение получат активные участники бота. Сначала выберите аудиторию, затем отправьте текст, файл, фото или голосовое и подтвердите отправку.", keyboard([
       [{ text: "Всем активным участникам", callback_data: "broadcast_all" }],
@@ -588,8 +599,12 @@ export class Bot {
     rows.push([{ text: `Отправить (${draft.recipients.length})`, callback_data: `broadcast_send:${draft.id}` }]);
     rows.push([{ text: "Отмена", callback_data: "broadcast_cancel" }]);
     const warning = separateText ? "\nДлинный текст будет отдельным сообщением: подпись Telegram ограничена 1024 символами." : "";
-    await this.sendText(chatId, `Предпросмотр рассылки\nАудитория: ${draft.tag || "все активные участники"}\nПолучателей: ${draft.recipients.length}\n\nВложения: ${names.length ? `\n${names.join("\n")}` : "нет"}\n\nМожно добавить до 3 файлов и 3 изображений.${warning}\nНиже — как получатели увидят рассылку.`, keyboard(rows), true);
-    if (showMedia) for (const content of contents) await this.telegram.sendContent(chatId, content);
+    await this.sendText(chatId, `Предпросмотр рассылки\nАудитория: ${draft.tag || "все активные участники"}\nПолучателей: ${draft.recipients.length}\n\nВложения: ${names.length ? `\n${names.join("\n")}` : "нет"}\n\nМожно добавить до 3 файлов и 3 изображений.${warning}\nНиже — как получатели увидят рассылку.`, contents.length && showMedia ? undefined : keyboard(rows), true);
+    if (showMedia) {
+      for (let index = 0; index < contents.length; index += 1) {
+        await this.telegram.sendContent(chatId, contents[index], index === contents.length - 1 ? { reply_markup: keyboard(rows) } : {});
+      }
+    }
   }
 
   async askBroadcastReply(chatId, id) {

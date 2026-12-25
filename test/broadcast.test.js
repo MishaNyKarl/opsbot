@@ -217,6 +217,10 @@ test("preview and delivery show a photo with text as its caption", async () => {
   assert.match(control.text, /Предпросмотр рассылки/);
   assert.equal(preview.content.type, "photo");
   assert.equal(preview.content.text, "Заголовок\nТекст");
+  assert.equal(control.extra?.reply_markup, undefined);
+  assert.ok(preview.extra.reply_markup.inline_keyboard.flat().some((button) => button.text.startsWith("Отправить")));
+  assert.ok(preview.extra.reply_markup.inline_keyboard.flat().some((button) => button.text.startsWith("Удалить")));
+  assert.ok(preview.extra.reply_markup.inline_keyboard.flat().some((button) => button.text === "Отмена"));
   const draft = bot.broadcastDrafts.get("1");
   let done;
   const deliver = bot.deliverBroadcast.bind(bot);
